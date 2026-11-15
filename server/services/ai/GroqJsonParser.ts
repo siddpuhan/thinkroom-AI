@@ -1,44 +1,38 @@
 import { logger } from "../../utils/logger.js";
+import { validateExtractionEnvelope, ValidatedExtractionEnvelope } from "./ExtractionContract.js";
+import { DeadlineService } from "./DeadlineService.js";
 
-export interface ExtractedTask {
-  title: string;
-  assigned_to: string | null;
-  priority: string;
-  deadline: string | null;
-  confidence: number;
-  source_message_id?: string;
-  is_update?: boolean;
-  update_type?: 'reassignment' | 'deadline_change' | 'confirmation' | 'general' | null;
+export type GroqPayload = ValidatedExtractionEnvelope;
+
+interface ParseContext {
+  timezone: string;
+  evidenceTimestamps: Map<string, Date>;
 }
 
-export interface ExtractedNote {
-  type: string;
-  content: string;
-  confidence: number;
-  source_message_id?: string;
-}
-
-export interface ExtractedDocument {
-  type: string;
-  title: string;
-  content: string;
-  confidence: number;
-  source_message_id?: string;
-}
-
-export interface GroqPayload {
-  tasks: ExtractedTask[];
-  notes: ExtractedNote[];
-  documents: ExtractedDocument[];
-  summary: string;
-  confidence: number;
+function normalizeRelativeDateDeadlines(value: unknown, context?: ParseContext): unknown {
+  if (!context || !value || typeof value !== "object") return value;
+  const envelope = value as { events?: unknown[] };
+  if (!Array.isArray(envelope.events)) return value;
+  for (const rawEvent of envelope.events) {
+    if (!rawEvent || typeof rawEvent !== "object") continue;
+    const event = rawEvent as Record<string, any>;
+    if (event.event_type !== "create_task" && event.event_type !== "update_task") continue;
+    const deadline = event.payload?.deadline;
+    if (!deadline || deadline.precision !== "date" || typeof deadline.source_text !== "string") continue;
+    const evidenceId = Array.isArray(event.evidence_message_ids) ? event.evidence_message_ids[0] : null;
+    const observedAt = evidenceId ? context.evidenceTimestamps.get(evidenceId) : undefined;
+    if (!observedAt) continue;
+    const normalized = DeadlineService.normalizeRelativeDateOnly(deadline.source_text, observedAt, context.timezone);
+    if (normalized) event.payload.deadline = normalized;
+  }
+  return value;
 }
 
 export class GroqJsonParser {
   /**
    * Cleans up markdown codeblock wrapper syntax and parses response string into JSON.
    */
-  static parse(rawResponse: string): GroqPayload {
+  static parse(rawResponse: string, context?: ParseContext): GroqPayload {
     let cleaned = rawResponse.trim();
 
     if (cleaned.startsWith("```")) {
@@ -51,38 +45,7 @@ export class GroqJsonParser {
     cleaned = cleaned.trim();
 
     try {
-      const parsed = JSON.parse(cleaned);
-
-      return {
-        tasks: Array.isArray(parsed.tasks) ? parsed.tasks.map((t: any) => ({
-          title: typeof t.title === 'string' ? t.title.trim() : '',
-          assigned_to: typeof t.assigned_to === 'string' ? t.assigned_to.trim() : null,
-          priority: ['low', 'medium', 'high', 'urgent'].includes(t.priority) ? t.priority : 'medium',
-          deadline: typeof t.deadline === 'string' ? t.deadline : null,
-          confidence: typeof t.confidence === 'number' ? t.confidence : 0.8,
-          source_message_id: typeof t.source_message_id === 'string' ? t.source_message_id.trim() : undefined,
-          is_update: typeof t.is_update === 'boolean' ? t.is_update : false,
-          update_type: typeof t.update_type === 'string' ? t.update_type.trim() : null
-        })) : [],
-        
-        notes: Array.isArray(parsed.notes) ? parsed.notes.map((n: any) => ({
-          type: typeof n.type === 'string' ? n.type.trim() : 'Observation',
-          content: typeof n.content === 'string' ? n.content.trim() : '',
-          confidence: typeof n.confidence === 'number' ? n.confidence : 0.8,
-          source_message_id: typeof n.source_message_id === 'string' ? n.source_message_id.trim() : undefined
-        })) : [],
-
-        documents: Array.isArray(parsed.documents) ? parsed.documents.map((d: any) => ({
-          type: typeof d.type === 'string' ? d.type.trim() : 'Decision',
-          title: typeof d.title === 'string' ? d.title.trim() : '',
-          content: typeof d.content === 'string' ? d.content.trim() : '',
-          confidence: typeof d.confidence === 'number' ? d.confidence : 0.8,
-          source_message_id: typeof d.source_message_id === 'string' ? d.source_message_id.trim() : undefined
-        })) : [],
-
-        summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
-        confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.9,
-      };
+      return validateExtractionEnvelope(normalizeRelativeDateDeadlines(JSON.parse(cleaned), context));
     } catch (err: any) {
       logger.error("GROQ-PARSER", `JSON parsing failed: ${err.message}`);
       throw new Error(`Failed to parse Groq response: ${err.message}`);

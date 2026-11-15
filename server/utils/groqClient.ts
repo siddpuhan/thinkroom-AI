@@ -36,12 +36,13 @@ export async function withGroqRetry<T>(
       clearTimeout(timeoutId);
       
       const isAbort = error.name === "AbortError" || error.message?.includes("aborted");
+      const isIntentionalAbort = error.intentionalAbort === true || error.code === "REQUEST_SUPERSEDED";
       const statusCode = error.status || error.statusCode;
       const isRateLimit = statusCode === 429 || error.message?.toLowerCase().includes("rate limit") || error.message?.toLowerCase().includes("429");
       const isServerError = statusCode >= 500;
       const isNetworkError = !statusCode && !isAbort;
       
-      const shouldRetry = (isRateLimit || isServerError || isNetworkError || isAbort) && attempt < maxRetries;
+      const shouldRetry = !isIntentionalAbort && (isRateLimit || isServerError || isNetworkError || isAbort) && attempt < maxRetries;
       
       if (!shouldRetry) {
         logger.error("GROQ-CLIENT", `Call failed after ${attempt} attempts. Error: ${error.message}`);

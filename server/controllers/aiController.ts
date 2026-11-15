@@ -39,8 +39,8 @@ export const processThinkRoomAI = async (roomId, userQuestion, io) => {
 
     // 3. Speak: Save the AI's answer back to PostgreSQL
     const insertResult = await pool.query(`
-      INSERT INTO messages (text, sender_name, room_id) 
-      VALUES ($1, $2, $3) 
+      INSERT INTO messages (text, sender_name, room_id, ai_excluded_from_extraction)
+      VALUES ($1, $2, $3, true)
       RETURNING id, text, sender_name, room_id, created_at
     `, [aiReply, 'ThinkRoom AI', roomId]);
 

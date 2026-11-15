@@ -3,8 +3,136 @@
 
 import { getDB } from '../../config/db.js';
 import { areTasksSimilar } from '../ai/DeduplicationService.js';
+import { ExtractionEvent } from '../ai/ExtractionContract.js';
 
 export class TaskService {
+  static async recordSourcesStrict(taskId: string, messageIds: string[], client: any) {
+    for (const messageId of messageIds) {
+      await client.query(
+        `INSERT INTO workspace_item_sources (workspace_item_id, item_type, message_id)
+         VALUES ($1, 'task', $2) ON CONFLICT (workspace_item_id, message_id) DO NOTHING`,
+        [taskId, messageId]
+      );
+    }
+  }
+
+  static async recordActivity(taskId: string, activityType: string, metadata: Record<string, unknown>, client: any) {
+    await client.query(
+      `INSERT INTO task_activity (task_id, activity_type, actor_id, metadata)
+       VALUES ($1, $2, 'AI_SYSTEM', $3::jsonb)`,
+      [taskId, activityType, JSON.stringify({ ...metadata, ai_generated: true })]
+    );
+  }
+
+  static async applyCreateEvent(roomId: string, event: Extract<ExtractionEvent, { event_type: 'create_task' }>, client: any) {
+    const payload = event.payload;
+    const deadline = payload.deadline?.iso || null;
+    const duplicate = await this.findMatchingTask(
+      roomId,
+      payload.title,
+      payload.assignee?.display_name || null,
+      deadline,
+      client
+    );
+    if (duplicate) return { action: 'ambiguous' as const, task: null, reason: `Potential duplicate active task ${duplicate.id}` };
+
+    const result = await client.query(
+      `INSERT INTO tasks
+         (room_id, source_message_id, title, description, assigned_to_name, assigned_to_user_id,
+          priority, status, deadline, deadline_precision, deadline_timezone, deadline_source_text, assignment_verification,
+          confidence, ai_generated, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,true,'AI_SYSTEM') RETURNING *`,
+      [roomId, event.evidence_message_ids[0], payload.title, payload.description || '',
+       payload.assignee?.display_name || null, payload.assignee?.user_id || null,
+       payload.priority || 'medium', payload.initial_status, deadline,
+       payload.deadline?.precision || null, payload.deadline?.timezone || null,
+       payload.deadline?.source_text || null, payload.assignee ? 'observed_participant' : 'unassigned', event.confidence]
+    );
+    const task = result.rows[0];
+    if (payload.assignee) {
+      await client.query(
+        `INSERT INTO task_assignments (task_id, user_id) VALUES ($1, $2)
+         ON CONFLICT (task_id, user_id) DO NOTHING`,
+        [task.id, payload.assignee.user_id]
+      );
+    }
+    await this.recordSourcesStrict(task.id, event.evidence_message_ids, client);
+    await this.recordActivity(task.id, 'created', { evidence_message_ids: event.evidence_message_ids }, client);
+    return { action: 'created' as const, task };
+  }
+
+  static async applyUpdateEvent(roomId: string, event: Extract<ExtractionEvent, { event_type: 'update_task' }>, client: any) {
+    const currentResult = await client.query(
+      `SELECT * FROM tasks WHERE id = $1 AND room_id = $2 AND is_deleted = false FOR UPDATE`,
+      [event.target_task_id, roomId]
+    );
+    const current = currentResult.rows[0];
+    if (!current) return { action: 'unmatched' as const, task: null, reason: 'Target task does not exist in this room' };
+
+    const payload = event.payload;
+    const changes: Array<{ field: string; column: string; value: unknown; previous: unknown }> = [];
+    if ('title' in payload) changes.push({ field: 'title', column: 'title', value: payload.title, previous: current.title });
+    if ('description' in payload) changes.push({ field: 'description', column: 'description', value: payload.description, previous: current.description });
+    if ('priority' in payload) changes.push({ field: 'priority', column: 'priority', value: payload.priority, previous: current.priority });
+    if ('assignee' in payload) {
+      changes.push({ field: 'assigned_to_name', column: 'assigned_to_name', value: payload.assignee?.display_name || null, previous: current.assigned_to_name });
+      changes.push({ field: 'assigned_to_user_id', column: 'assigned_to_user_id', value: payload.assignee?.user_id || null, previous: current.assigned_to_user_id });
+      changes.push({ field: 'assignment_verification', column: 'assignment_verification', value: payload.assignee ? 'observed_participant' : 'unassigned', previous: current.assignment_verification });
+    }
+    if ('deadline' in payload) {
+      changes.push({ field: 'deadline', column: 'deadline', value: payload.deadline?.iso || null, previous: current.deadline });
+      changes.push({ field: 'deadline_precision', column: 'deadline_precision', value: payload.deadline?.precision || null, previous: current.deadline_precision });
+      changes.push({ field: 'deadline_timezone', column: 'deadline_timezone', value: payload.deadline?.timezone || null, previous: current.deadline_timezone });
+      changes.push({ field: 'deadline_source_text', column: 'deadline_source_text', value: payload.deadline?.source_text || null, previous: current.deadline_source_text });
+    }
+    const values = changes.map(change => change.value);
+    const assignments = changes.map((change, index) => `${change.column} = $${index + 1}`);
+    values.push(event.target_task_id);
+    const result = await client.query(
+      `UPDATE tasks SET ${assignments.join(', ')}, updated_at = NOW() WHERE id = $${values.length} RETURNING *`,
+      values
+    );
+    if ('assignee' in payload) {
+      await client.query(`DELETE FROM task_assignments WHERE task_id = $1`, [event.target_task_id]);
+      if (payload.assignee) {
+        await client.query(`INSERT INTO task_assignments (task_id, user_id) VALUES ($1, $2) ON CONFLICT (task_id, user_id) DO NOTHING`, [event.target_task_id, payload.assignee.user_id]);
+      }
+    }
+    await this.recordSourcesStrict(event.target_task_id, event.evidence_message_ids, client);
+    for (const change of changes) {
+      if (String(change.previous ?? '') !== String(change.value ?? '')) {
+        await this.recordActivity(event.target_task_id, 'field_updated', {
+          field: change.field, previous_value: change.previous, new_value: change.value,
+          evidence_message_ids: event.evidence_message_ids
+        }, client);
+      }
+    }
+    return { action: 'updated' as const, task: result.rows[0] };
+  }
+
+  static async applyStatusEvent(roomId: string, event: Extract<ExtractionEvent, { event_type: 'change_task_status' }>, client: any) {
+    const currentResult = await client.query(
+      `SELECT * FROM tasks WHERE id = $1 AND room_id = $2 AND is_deleted = false FOR UPDATE`,
+      [event.target_task_id, roomId]
+    );
+    const current = currentResult.rows[0];
+    if (!current) return { action: 'unmatched' as const, task: null, reason: 'Target task does not exist in this room' };
+    const status = event.payload.status;
+    const result = await client.query(
+      `UPDATE tasks SET status = $1,
+         completed_at = CASE WHEN $1 = 'completed' THEN NOW() ELSE NULL END,
+         cancelled_at = CASE WHEN $1 = 'cancelled' THEN NOW() ELSE NULL END,
+         blocked_at = CASE WHEN $1 = 'blocked' THEN NOW() ELSE NULL END,
+         updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [status, event.target_task_id]
+    );
+    await this.recordSourcesStrict(event.target_task_id, event.evidence_message_ids, client);
+    await this.recordActivity(event.target_task_id, 'status_updated', {
+      previous_value: current.status, new_value: status, reason: event.payload.reason || null,
+      evidence_message_ids: event.evidence_message_ids
+    }, client);
+    return { action: 'status_changed' as const, task: result.rows[0] };
+  }
   /**
    * Finds an existing active task in the room that is semantically similar to the target task.
    */
@@ -18,7 +146,8 @@ export class TaskService {
   ) {
     const db = client || getDB();
     const result = await db.query(
-      `SELECT * FROM tasks WHERE room_id = $1 AND is_deleted = false ORDER BY created_at ASC`,
+      `SELECT * FROM tasks WHERE room_id = $1 AND is_deleted = false AND is_archived = false
+         AND status IN ('pending', 'in_progress', 'blocked') ORDER BY updated_at DESC`,
       [roomId]
     );
 
@@ -39,13 +168,13 @@ export class TaskService {
       }
     }
 
-    // 2. Try matching allowing deadline changes when title & assignee match
+    // 2. Normal creation matching preserves deadline distinctions.
     for (const candidate of candidates) {
       if (
         areTasksSimilar(
           { title, assignedTo, deadline },
           { title: candidate.title, assigned_to_name: candidate.assigned_to_name, deadline: candidate.deadline },
-          { ignoreDeadline: true }
+          undefined
         )
       ) {
         return candidate;
@@ -222,7 +351,7 @@ export class TaskService {
 
   static async updateStatus(taskId: string, newStatus: string, actorId?: string, client?: any) {
     const db = client || getDB();
-    const validStatuses = ['pending', 'in_progress', 'completed', 'cancelled'];
+    const validStatuses = ['pending', 'in_progress', 'blocked', 'completed', 'cancelled'];
     if (!validStatuses.includes(newStatus)) {
       throw new Error(`Invalid status: ${newStatus}`);
     }

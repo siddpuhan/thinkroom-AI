@@ -26,8 +26,18 @@ const connectDB = async () => {
         sender_id UUID REFERENCES public.users(id) ON DELETE SET NULL,
         sender_name TEXT,
         room_id TEXT,
+        ai_excluded_from_extraction BOOLEAN NOT NULL DEFAULT false,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
+    `);
+    await client.query(`ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS ai_excluded_from_extraction BOOLEAN NOT NULL DEFAULT false;`);
+    await client.query(`
+      UPDATE public.messages
+      SET ai_excluded_from_extraction = true
+      WHERE text ~* '@(senior_dev|designer|security|pm|mentor|debugger|ai)([^a-z0-9_]|$)'
+         OR sender_name IN ('ThinkRoom AI', 'Senior Architect', 'Lead Designer',
+                            'Cybersec Engineer', 'Product Manager', 'Friendly Mentor',
+                            'Root-Cause Analyst');
     `);
 
     // users — mirrors auth.users (Supabase Auth identity)
@@ -162,6 +172,58 @@ const connectDB = async () => {
       );
     `);
 
+    // Phase 2 task identity and lifecycle fields.
+    await client.query(`ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS assigned_to_user_id UUID REFERENCES public.users(id) ON DELETE SET NULL;`);
+    await client.query(`ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS deadline_precision TEXT CHECK (deadline_precision IN ('date', 'datetime'));`);
+    await client.query(`ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS deadline_timezone TEXT;`);
+    await client.query(`ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS deadline_source_text TEXT;`);
+    await client.query(`ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;`);
+    await client.query(`ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;`);
+    await client.query(`ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ;`);
+    await client.query(`ALTER TABLE public.tasks DROP CONSTRAINT IF EXISTS tasks_status_check;`);
+    await client.query(`ALTER TABLE public.tasks ADD CONSTRAINT tasks_status_check CHECK (status IN ('pending','in_progress','blocked','completed','cancelled'));`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS public.decisions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(), room_id TEXT NOT NULL,
+        title TEXT NOT NULL CHECK (length(trim(title)) > 0), description TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('proposed','confirmed','rejected','superseded')),
+        created_by TEXT DEFAULT 'AI_SYSTEM', confirmed_by UUID REFERENCES public.users(id) ON DELETE SET NULL,
+        decided_at TIMESTAMPTZ, supersedes_decision_id UUID REFERENCES public.decisions(id) ON DELETE SET NULL,
+        confidence DOUBLE PRECISION NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS public.ai_extraction_events (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(), room_id TEXT NOT NULL, schema_version TEXT NOT NULL,
+        event_type TEXT NOT NULL, event_fingerprint TEXT NOT NULL, proposed_target_id UUID,
+        evidence_message_ids UUID[] NOT NULL DEFAULT ARRAY[]::UUID[], confidence DOUBLE PRECISION,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        disposition TEXT NOT NULL CHECK (disposition IN ('accepted','rejected','needs_review','awaiting_context','failed_validation','superseded')),
+        failure_reason TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        resolved_at TIMESTAMPTZ, UNIQUE(room_id, event_fingerprint)
+      );
+    `);
+    await client.query(`CREATE TABLE IF NOT EXISTS public.room_ai_settings (room_id TEXT PRIMARY KEY, timezone TEXT NOT NULL DEFAULT 'UTC', created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS public.ai_provider_attempt_budgets (
+        room_id TEXT NOT NULL, burst_key TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        max_attempts INTEGER NOT NULL DEFAULT 12 CHECK (max_attempts > 0),
+        last_model TEXT, last_attempt_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (room_id, burst_key), CHECK (attempts <= max_attempts)
+      );
+    `);
+    await client.query(`ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS assignment_verification TEXT;`);
+    await client.query(`UPDATE public.tasks SET assignment_verification = CASE WHEN assigned_to_user_id IS NOT NULL OR assigned_to_name IS NOT NULL THEN 'observed_participant' ELSE 'unassigned' END WHERE assignment_verification IS NULL;`);
+    await client.query(`ALTER TABLE public.tasks ALTER COLUMN assignment_verification SET DEFAULT 'unassigned';`);
+    await client.query(`ALTER TABLE public.tasks ALTER COLUMN assignment_verification SET NOT NULL;`);
+    await client.query(`ALTER TABLE public.tasks DROP CONSTRAINT IF EXISTS tasks_assignment_verification_check;`);
+    await client.query(`ALTER TABLE public.tasks ADD CONSTRAINT tasks_assignment_verification_check CHECK (assignment_verification IN ('verified_member','observed_participant','unassigned'));`);
+
     // documents
     await client.query(`
       CREATE TABLE IF NOT EXISTS public.documents (
@@ -233,9 +295,34 @@ const connectDB = async () => {
         room_id TEXT PRIMARY KEY,
         last_analyzed_message_id UUID REFERENCES public.messages(id) ON DELETE SET NULL,
         last_analyzed_created_at TIMESTAMPTZ,
+        last_screened_message_id UUID REFERENCES public.messages(id) ON DELETE SET NULL,
+        last_screened_created_at TIMESTAMPTZ,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
     `);
+    await client.query(`ALTER TABLE public.room_ai_cursors ADD COLUMN IF NOT EXISTS last_screened_message_id UUID REFERENCES public.messages(id) ON DELETE SET NULL;`);
+    await client.query(`ALTER TABLE public.room_ai_cursors ADD COLUMN IF NOT EXISTS last_screened_created_at TIMESTAMPTZ;`);
+    await client.query(`
+      UPDATE public.room_ai_cursors
+      SET last_screened_message_id = last_analyzed_message_id,
+          last_screened_created_at = last_analyzed_created_at
+      WHERE last_screened_created_at IS NULL
+        AND last_analyzed_created_at IS NOT NULL;
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS public.message_ai_screening (
+        message_id UUID PRIMARY KEY REFERENCES public.messages(id) ON DELETE CASCADE,
+        room_id TEXT NOT NULL,
+        classification TEXT NOT NULL CHECK (classification IN ('ordinary', 'ambiguous', 'relevant', 'analyzed')),
+        score DOUBLE PRECISION NOT NULL DEFAULT 0,
+        reasons JSONB NOT NULL DEFAULT '[]'::jsonb,
+        reconsider_count INTEGER NOT NULL DEFAULT 0,
+        screened_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        analyzed_at TIMESTAMPTZ
+      );
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_message_ai_screening_room_state ON public.message_ai_screening (room_id, classification, screened_at DESC);`);
+    await client.query(`ALTER TABLE public.message_ai_screening ENABLE ROW LEVEL SECURITY;`);
 
     // workspace_item_sources
     await client.query(`
@@ -271,6 +358,13 @@ const connectDB = async () => {
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_workspace_item_sources_item ON public.workspace_item_sources (workspace_item_id, item_type);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_workspace_item_sources_msg ON public.workspace_item_sources (message_id);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_tasks_room_active_updated ON public.tasks(room_id, updated_at DESC) WHERE is_deleted = false AND is_archived = false AND status IN ('pending','in_progress','blocked');`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_tasks_assigned_to_user ON public.tasks(assigned_to_user_id);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_decisions_room_state_updated ON public.decisions(room_id, state, updated_at DESC);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_extraction_events_room_disposition ON public.ai_extraction_events(room_id, disposition, created_at DESC);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_provider_attempt_budgets_updated ON public.ai_provider_attempt_budgets(updated_at DESC);`);
+    await client.query(`ALTER TABLE public.workspace_item_sources DROP CONSTRAINT IF EXISTS workspace_item_sources_item_type_check;`);
+    await client.query(`ALTER TABLE public.workspace_item_sources ADD CONSTRAINT workspace_item_sources_item_type_check CHECK (item_type IN ('task','note','document','decision'));`);
 
 
     // idempotent RLS enable
@@ -283,6 +377,10 @@ const connectDB = async () => {
     await client.query(`ALTER TABLE IF EXISTS public.task_assignments ENABLE ROW LEVEL SECURITY;`);
     await client.query(`ALTER TABLE IF EXISTS public.documents ENABLE ROW LEVEL SECURITY;`);
     await client.query(`ALTER TABLE IF EXISTS public.notes ENABLE ROW LEVEL SECURITY;`);
+    await client.query(`ALTER TABLE IF EXISTS public.decisions ENABLE ROW LEVEL SECURITY;`);
+    await client.query(`ALTER TABLE IF EXISTS public.ai_extraction_events ENABLE ROW LEVEL SECURITY;`);
+    await client.query(`ALTER TABLE IF EXISTS public.room_ai_settings ENABLE ROW LEVEL SECURITY;`);
+    await client.query(`ALTER TABLE IF EXISTS public.ai_provider_attempt_budgets ENABLE ROW LEVEL SECURITY;`);
 
     // idempotent realtime registration
     await client.query(`

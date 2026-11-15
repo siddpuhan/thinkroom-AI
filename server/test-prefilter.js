@@ -1,8 +1,9 @@
 // test-prefilter.js — Quick diagnostic test
+// Run with: node --loader ts-node/esm test-prefilter.js
 import dotenv from 'dotenv';
 dotenv.config();
 
-import { PrefilterService } from './services/ai/PrefilterService.js';
+import { MessageRelevanceService } from './services/ai/MessageRelevanceService.js';
 
 const testMessages = [
   // Previously passing
@@ -22,9 +23,9 @@ const testMessages = [
   "OD build the dashboard",
 ];
 
-console.log("=== PrefilterService Test ===\n");
-testMessages.forEach(msg => {
-  const result = PrefilterService.shouldTriggerExtraction(msg);
-  const icon = result ? "✅ PASS" : "❌ SKIP";
-  console.log(`${icon}  "${msg}"\n`);
+console.log("=== MessageRelevanceService Test ===\n");
+testMessages.forEach((msg, index) => {
+  const result = MessageRelevanceService.classifyBurst([{ id: `diagnostic-${index}`, text: msg }]);
+  const icon = result.classification === 'ordinary' ? "❌ SKIP" : "✅ PASS";
+  console.log(`${icon} [${result.classification}:${result.score}] "${msg}"\n`);
 });

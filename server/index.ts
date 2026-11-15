@@ -10,6 +10,7 @@ import resourceRoutes from "./routes/resourceRoutes.js";
 import { syncUser } from "./controllers/userController.js";
 import { MemoryService } from "./services/memory/MemoryService.js";
 import { setupSocket } from "./controllers/socketController.js";
+import { AIWorker } from "./services/ai/AIWorker.js";
 import { securityMiddleware } from "./middleware/security.js";
 import { httpLogger } from "./middleware/logger.js";
 import { errorHandler } from "./middleware/errorHandler.js";
@@ -62,6 +63,7 @@ const startServer = async () => {
   await connectDB();
 
   setupSocket(io);
+  await AIWorker.recoverPendingRooms(io);
 
   httpServer.on('error', (err) => {
     if ((err as any).code === 'EADDRINUSE') {

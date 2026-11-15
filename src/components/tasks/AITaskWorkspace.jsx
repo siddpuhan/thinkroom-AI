@@ -148,7 +148,7 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
   const assignedName = task.assignedToName || task.assigned_to_name || task.assigned_to || null;
   const priorityClass = task.priority || 'medium';
   const isCompleted = task.status === 'completed';
-  const deadlineLabel = formatDeadline(task.deadline);
+  const deadlineLabel = formatDeadline(task.deadline || task.deadline_date);
 
   if (isEditing) {
     return (
@@ -214,7 +214,10 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
 
       <div className="ai-task-card-meta">
         {assignedName && (
-          <span className="ai-task-assignee"><span>👤</span>{assignedName}</span>
+          <span className="ai-task-assignee">
+            <span>👤</span>{assignedName}
+            {task.assignment_verification === 'observed_participant' && <small> (observed participant)</small>}
+          </span>
         )}
         <span className={`ai-task-priority priority-${priorityClass}`}>{priorityClass}</span>
         {deadlineLabel && <span className="ai-task-deadline">{deadlineLabel}</span>}
@@ -232,6 +235,16 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
               ✓ Done
             </button>
           )}
+          {task.status === 'blocked' && (
+            <button className="ai-task-action-btn start" onClick={() => handleStatusChange('in_progress')}>
+              ▶ Resume
+            </button>
+          )}
+          {task.status === 'cancelled' && (
+            <button className="ai-task-action-btn start" onClick={() => handleStatusChange('pending')}>
+              ↻ Reopen
+            </button>
+          )}
         </div>
       )}
     </motion.div>
@@ -246,7 +259,9 @@ AITaskCard.displayName = 'AITaskCard';
 const SECTION_CONFIG = {
   pending:     { label: '🔵 Pending',     color: '#60a5fa' },
   in_progress: { label: '🟡 In Progress', color: '#fbbf24' },
+  blocked:     { label: '🟠 Blocked',     color: '#fb923c' },
   completed:   { label: '✅ Completed',   color: '#4ade80' },
+  cancelled:   { label: '⚫ Cancelled',   color: '#94a3b8' },
 };
 
 const AITaskSection = memo(({ status, socket, roomId }) => {
@@ -1113,7 +1128,9 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
               <>
                 <AITaskSection status="pending"     socket={socket} roomId={roomId} />
                 <AITaskSection status="in_progress" socket={socket} roomId={roomId} />
+                <AITaskSection status="blocked"     socket={socket} roomId={roomId} />
                 <AITaskSection status="completed"   socket={socket} roomId={roomId} />
+                <AITaskSection status="cancelled"   socket={socket} roomId={roomId} />
               </>
             )}
           </>
@@ -1247,6 +1264,8 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
   const upsertNote = useTaskStore(state => state.upsertNote);
   const removeNote = useTaskStore(state => state.removeNote);
   const upsertSummary = useTaskStore(state => state.upsertSummary);
+  const setDecisions = useTaskStore(state => state.setDecisions);
+  const upsertDecision = useTaskStore(state => state.upsertDecision);
   const setGeneratingTask = useTaskStore(state => state.setGeneratingTask);
 
   // Handle permanent hard deletion of items confirmed by user
@@ -1293,6 +1312,7 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
         setNotes([]);
       }
     });
+    socket.emit('get_decisions', { roomId }, (decisions) => setDecisions(decisions || []));
 
     // Realtime message/AI pipeline event listeners
     const handleTaskCreated = (task) => {
@@ -1352,6 +1372,7 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
         });
       }
     };
+    const handleDecisionChanged = (decision) => upsertDecision(decision);
 
     socket.on('task_created', handleTaskCreated);
     socket.on('task_updated', handleTaskUpdated);
@@ -1365,6 +1386,8 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
     socket.on('note_updated', handleNoteUpdated);
     socket.on('note_deleted', handleNoteDeleted);
     socket.on('summary_updated', handleSummaryUpdated);
+    socket.on('decision_created', handleDecisionChanged);
+    socket.on('decision_updated', handleDecisionChanged);
 
     // AI processing indicators (server emits these around Gemini calls)
     const handleTaskGenerationStatus = ({ status }) => {
@@ -1389,11 +1412,13 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
       socket.off('note_updated', handleNoteUpdated);
       socket.off('note_deleted', handleNoteDeleted);
       socket.off('summary_updated', handleSummaryUpdated);
+      socket.off('decision_created', handleDecisionChanged);
+      socket.off('decision_updated', handleDecisionChanged);
 
       socket.off('task_generation_status', handleTaskGenerationStatus);
       socket.off('decision_analysis_status', handleDecisionAnalysisStatus);
     };
-  }, [socket, roomId, setTasks, setDocuments, setNotes, upsertTask, removeTask, upsertDocument, removeDocument, upsertNote, removeNote, upsertSummary, setGeneratingTask]);
+  }, [socket, roomId, setTasks, setDocuments, setNotes, setDecisions, upsertTask, removeTask, upsertDocument, removeDocument, upsertNote, removeNote, upsertSummary, upsertDecision, setGeneratingTask]);
 
   // ── Reset state on room change ───────────────────────────
   useEffect(() => {

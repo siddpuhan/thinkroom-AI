@@ -10,6 +10,7 @@ import { ConversationBuffer } from "../services/ai/ConversationBuffer.js";
 import { NotesService } from "../services/notes/NotesService.js";
 import { SummaryBuilder } from "../services/summary/SummaryBuilder.js";
 import { MemoryService } from "../services/memory/MemoryService.js";
+import { DecisionService } from "../services/decisions/DecisionService.js";
 import { logger } from "../utils/logger.js";
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -75,7 +76,7 @@ io.on("connection", (socket) => {
 
   // ─── Message Handling ──────────────────────────────────────
   socket.on("send_message", ({ roomId, message }) => {
-    logStage("MESSAGE_RECEIVED", { id: message?.id, roomId, sender: message?.sender_name });
+    logStage("MESSAGE_RECEIVED", { id: message?.id, roomId });
 
     // 1. Immediately broadcast to room (chat rendering)
     io.to(roomId).emit("receive_message", message);
@@ -98,6 +99,7 @@ io.on("connection", (socket) => {
     // 3. Unified Background AI Worker (debounced, non-blocking, asynchronous)
     ConversationBuffer.push(roomId, message);
     if (roomId && message?.id) {
+      logStage("AI_PIPELINE_ENQUEUED", { roomId, messageId: message.id, source: "socket" });
       console.log(`[AI_DEBUG] MESSAGE_CREATED\nroom=${roomId}\nmessage=${message.id}`);
       console.log(`[AI_DEBUG] WORKER_SCHEDULED\nroom=${roomId}`);
     }
@@ -234,6 +236,15 @@ io.on("connection", (socket) => {
     } catch (err) {
       console.error(`[SOCKET] ❌ get_documents error:`, err.message);
       if (typeof callback === 'function') callback([]);
+    }
+  });
+
+  socket.on("get_decisions", async ({ roomId }, callback) => {
+    try {
+      callback(await DecisionService.getByRoom(roomId, getDB()));
+    } catch (err: any) {
+      console.error(`[SOCKET] get_decisions error:`, err.message);
+      callback([]);
     }
   });
 
