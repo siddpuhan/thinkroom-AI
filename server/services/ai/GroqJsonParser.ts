@@ -18,7 +18,7 @@ function normalizeRelativeDateDeadlines(value: unknown, context?: ParseContext):
     const event = rawEvent as Record<string, any>;
     if (event.event_type !== "create_task" && event.event_type !== "update_task") continue;
     const deadline = event.payload?.deadline;
-    if (!deadline || deadline.precision !== "date" || typeof deadline.source_text !== "string") continue;
+    if (!deadline || typeof deadline.source_text !== "string") continue;
     const evidenceId = Array.isArray(event.evidence_message_ids) ? event.evidence_message_ids[0] : null;
     const observedAt = evidenceId ? context.evidenceTimestamps.get(evidenceId) : undefined;
     if (!observedAt) continue;
@@ -47,8 +47,12 @@ export class GroqJsonParser {
     try {
       return validateExtractionEnvelope(normalizeRelativeDateDeadlines(JSON.parse(cleaned), context));
     } catch (err: any) {
-      logger.error("GROQ-PARSER", `JSON parsing failed: ${err.message}`);
-      throw new Error(`Failed to parse Groq response: ${err.message}`);
+      const issueCount = Array.isArray(err?.issues) ? err.issues.length : 0;
+      const safeReason = issueCount > 0
+        ? `response envelope failed schema validation (${issueCount} issue${issueCount === 1 ? "" : "s"})`
+        : "response body was not valid JSON";
+      logger.error("GROQ-PARSER", `Provider output rejected: ${safeReason}`);
+      throw new Error(`Failed to parse Groq response: ${safeReason}`);
     }
   }
 }

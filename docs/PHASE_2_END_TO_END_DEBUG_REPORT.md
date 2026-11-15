@@ -274,3 +274,120 @@ Results:
 ### Current live acceptance status
 
 The original message did **not** create a task and remains represented by a quarantined event. Because its durable cursor has already advanced, this code correction does not silently replay it, reset the cursor, or modify shared QA data. After deploying/restarting the corrected backend, a newly submitted explicit commitment must be tested. The feature must not be declared live-accepted until the resulting second task is present in PostgreSQL and visible after a workspace refresh.
+
+## Silent empty extraction reliability correction — 2026-11-15
+
+### Exact root cause
+
+The parser accepted a strict schema-v2 envelope whose `events` array was empty. This produced `validEvents: 0` and `invalidEvents: 0`. The worker persisted no extraction-event disposition but still marked candidate messages analyzed and advanced both durable cursors. The relevant commitment therefore disappeared from future incremental processing without an accepted event, quarantine, or explicit abstention.
+
+An unexpected response shape, refusal text, malformed JSON, or parser fallback did **not** produce that particular zero/zero outcome. `rawEnvelopeSchema` requires `schema_version: "2.0"` and an `events` array; malformed/unexpected output throws and rolls back. A provider abstention would be a validated `abstain` event and therefore produce `validEvents: 1`.
+
+### The 74-character response limitation
+
+The previous implementation retained only `response_length=74`. It did not log or persist the raw body or a response hash. The relevant summary row is mutable and has since been overwritten by later processing. Consequently, the historical response cannot be reconstructed byte-for-byte without guessing. The logs prove it was a valid strict envelope with `events: []`, but they do not prove whether it also contained an optional summary.
+
+For future incidents, an empty extraction record stores a SHA-256 response hash and whether a summary was present. The raw response is still not persisted, avoiding retention of potentially sensitive chat-derived content.
+
+Read-only database inspection found three exact homepage-commitment messages. The two early QA copies were analyzed with no extraction records or tasks, consistent with the silent-empty path. A later copy in room `312` followed a different, already-durable path: Groq proposed a task, but its weekday deadline used incorrect precision/timezone metadata and was stored as `failed_validation`. The weekday normalizer now also corrects simple weekday source text when the provider incorrectly labels it `datetime`; expressions containing an actual time are not rewritten.
+
+### Before and after
+
+Before:
+
+- Valid envelope with `events: []` → no event record → cursor advanced.
+- Malformed/unusable output → rollback and bounded retry/recovery.
+- Explicit abstention → durable `awaiting_context` event → cursor advanced.
+
+After:
+
+- Valid envelope with `events: []` → idempotent `empty_extraction` event with `needs_review`, evidence IDs, reason, response hash, and summary-presence flag → cursor advances only after that record is durable.
+- Malformed shape, refusal text, empty body, or unusable JSON → transaction rollback, no cursor advancement, existing one automatic retry and startup recovery remain available, and the durable 12-attempt budget remains authoritative.
+- Explicit provider abstention → durable `abstain`/`awaiting_context` record before cursor advancement.
+- Valid task extraction → existing evidence, validation, task/source persistence, and post-commit socket flow are unchanged.
+
+The `empty_extraction` fingerprint is derived from room, sorted evidence IDs, and response hash. Reprocessing the same result upserts the same row instead of creating duplicates.
+
+### Files changed
+
+- `server/services/ai/AIWorker.ts` — detects validated empty envelopes, computes a safe response hash, persists the disposition, and counts it as quarantined before cursor advancement.
+- `server/services/ai/ExtractionEventService.ts` — idempotent `recordEmptyExtraction()` persistence.
+- `server/services/ai/GroqJsonParser.ts` — completes the earlier deterministic weekday normalization for provider-mislabelled precision.
+- `server/test-message-relevance.ts` — empty, unexpected-shape, refusal, abstention, recovery, cursor, successful extraction, and deadline regressions.
+- `server/test-task-intelligence.ts` — empty-disposition fingerprint/idempotency regression.
+
+No migration is required. `ai_extraction_events.event_type` is unrestricted text, and `needs_review` is already an allowed disposition.
+
+### Regression results
+
+- Backend TypeScript: passed.
+- Targeted ESLint: passed.
+- Phase 1.1 relevance/worker suite: **31/31 passed**.
+- Phase 2 combined suite: **25/25 passed**.
+- Task intelligence: **15/15 passed**.
+- Extraction contract: **4/4 passed**.
+- Legacy prefilter examples: passed, including ordinary-message suppression.
+- Production build: application compilation passed, but final TypeScript checking remains blocked by the pre-existing missing `lucide-react` declaration in `src/components/chat/ChatInput.tsx`.
+- Live provider calls: none.
+- Live database mutations: none.
+
+The historical messages remain behind an advanced cursor and were not replayed or reset. The correction is regression-verified, but live acceptance still requires a fresh message after deployment and confirmation that the task is both persisted and visible.
+
+## Room 112 extraction-semantics investigation — 2026-11-15
+
+### Exact root cause
+
+Room `112` contained two consecutive copies of the homepage commitment:
+
+1. Message `31fcf88f-d143-4558-8c3c-92cc2ab19b28` produced a `create_task` proposal with the correct title, authenticated assignee, Friday deadline, pending status, and evidence ID. The model omitted the event-level `schema_version`, so contract validation durably rejected it. Despite zero accepted events, the worker persisted the model-authored rolling summary claiming that the task had been created.
+2. Message `dabc7607-73d8-4099-80d4-02128747f3ee` then reached the model with an identical historical message, no active task, and the false rolling summary `Created task for homepage redesign with Friday deadline assigned to SIDDHARTH PUHAN`. The prompt also said not to create duplicate events. The model recognized the task in its summary but returned a valid envelope with `events: []`; this became the durable `empty_extraction` record observed in the logs.
+
+The historical 157-character body was not retained and cannot be reproduced byte-for-byte. Its stored SHA-256 hash is available for correlation, and the persisted summary plus zero/zero validation result prove the semantic outcome. No claim is made about whitespace, key order, or the exact `summary_confidence` token.
+
+### Prompt and model configuration findings
+
+The previous system prompt had three interacting weaknesses:
+
+- Its only envelope example showed `events: []`, creating a strong empty-output template.
+- It described commitments abstractly but gave no explicit instruction that `I will …` and `I'll …` are accepted first-person ownership.
+- It allowed a summary alongside events but did not state that a summary can never replace an extraction event.
+
+The provider request used `response_format: { type: "json_object" }`. Groq documents JSON Object Mode as syntax-only, without schema adherence. The selected `openai/gpt-oss-120b` model supports JSON Schema Mode, including strict and best-effort modes. The implementation now uses best-effort JSON Schema mode because the existing event union intentionally contains optional, event-specific properties; the supplied schema requires a non-empty event array and the common event fields, while the existing Zod contract remains the final authority. See Groq’s [Structured Outputs documentation](https://console.groq.com/docs/structured-outputs) and [GPT-OSS 120B model capabilities](https://console.groq.com/docs/model/openai/gpt-oss-120b).
+
+### Corrections
+
+- Replaced JSON Object Mode with `json_schema`, `strict: false`, requiring `events.minItems = 1` and the common version/type/confidence/evidence/payload fields.
+- Made structured-output mismatch HTTP 400 responses retryable within the existing bounded two-attempt provider wrapper. Each physical attempt still reserves from the durable 12-attempt budget.
+- Replaced the empty-array prompt example with a non-empty event requirement.
+- Added explicit rules for first-person commitments, proposals such as `We should …`, and mandatory abstention when no supported event is justified.
+- Prohibited summaries from substituting for events.
+- Persist rolling summaries only after at least one extraction event is accepted. Invalid, empty, abstained, duplicate-held, or otherwise unresolved events can no longer write a summary claiming an unapplied side effect.
+- Expanded safe empty-extraction diagnostics with model ID, response length, relevance class/score/reason codes, response hash, and summary presence. No message body, prompt, response body, credential, or token is logged or stored.
+
+### Deterministic regression coverage
+
+- `I will complete the homepage redesign by Friday.` → mocked `create_task`, pending, exact evidence, authenticated assignee, normalized Friday deadline.
+- `I'll review the pull request tomorrow.` → mocked `create_task`, pending, exact evidence and tomorrow deadline.
+- `I will prepare the API documentation.` → mocked `create_task` without an invented deadline.
+- `We should fix the login bug before release.` → explicit abstention rather than fabricated ownership.
+- Ordinary conversation remains locally suppressed with zero provider calls.
+- `I will handle it.` without a unique target → explicit abstention/ review path.
+- Empty envelope → durable review record and no false summary write.
+- Valid task event → task/source persistence precedes summary persistence and cursor advancement.
+- Malformed/refusal output → rollback and no cursor advancement.
+- Recovery and repeated empty disposition remain bounded and idempotent.
+
+### Results and current status
+
+- Backend TypeScript: passed.
+- Targeted ESLint: passed.
+- Phase 1.1 relevance/worker suite: **31/31 passed**.
+- Phase 2 combined suite: **28/28 passed**.
+- Extraction-contract and prompt/configuration suite: **7/7 passed**.
+- Legacy prefilter checks: passed.
+- Production application compilation: passed; final frontend type-check remains blocked by the pre-existing missing `lucide-react` declaration in `src/components/chat/ChatInput.tsx`.
+- Live Groq calls: none.
+- Production/shared-data writes: none.
+- Migration required: no.
+
+The extraction changes are deterministically regression-verified. Live extraction is **not** declared fixed until a fresh post-deployment room message produces a persisted task and the task remains visible after workspace refresh.

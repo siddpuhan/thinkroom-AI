@@ -14,6 +14,47 @@ export function eventFingerprint(roomId: string, event: unknown): string {
 }
 
 export class ExtractionEventService {
+  static async recordEmptyExtraction(
+    roomId: string,
+    evidenceMessageIds: string[],
+    responseHash: string,
+    diagnostics: {
+      has_summary: boolean;
+      model: string;
+      response_length: number;
+      relevance_classification: string;
+      relevance_score: number;
+      relevance_reasons: string[];
+    },
+    client: any
+  ) {
+    const diagnostic = {
+      kind: "provider_empty_events",
+      evidence_message_ids: [...evidenceMessageIds].sort(),
+      response_hash: responseHash
+    };
+    const result = await client.query(
+      `INSERT INTO ai_extraction_events
+         (room_id, schema_version, event_type, event_fingerprint, evidence_message_ids,
+          confidence, payload, disposition, failure_reason)
+       VALUES ($1, '2.0', 'empty_extraction', $2, $3::uuid[], NULL, $4::jsonb,
+               'needs_review', 'Provider returned a valid extraction envelope with no events')
+       ON CONFLICT (room_id, event_fingerprint)
+       DO UPDATE SET payload = EXCLUDED.payload,
+                     disposition = EXCLUDED.disposition,
+                     failure_reason = EXCLUDED.failure_reason,
+                     updated_at = NOW()
+       RETURNING *`,
+      [
+        roomId,
+        eventFingerprint(roomId, diagnostic),
+        evidenceMessageIds,
+        JSON.stringify({ response_hash: responseHash, ...diagnostics })
+      ]
+    );
+    return result.rows[0];
+  }
+
   static validateEvidence(event: ExtractionEvent, authorizedMessageIds: Set<string>): string | null {
     for (const messageId of event.evidence_message_ids) {
       if (!authorizedMessageIds.has(messageId)) return `Evidence message ${messageId} is outside the authorized room context`;
@@ -55,13 +96,39 @@ export class ExtractionEventService {
   }
 
   static async quarantineInvalid(roomId: string, invalid: InvalidExtractionEvent, client: any) {
+    const rawRecord = invalid.raw && typeof invalid.raw === "object"
+      ? invalid.raw as Record<string, unknown>
+      : {};
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const evidenceMessageIds = Array.isArray(rawRecord.evidence_message_ids)
+      ? [...new Set(rawRecord.evidence_message_ids.filter(
+          (value): value is string => typeof value === "string" && uuidPattern.test(value)
+        ))].slice(0, 20)
+      : [];
+    const diagnosticPayload = {
+      raw_event: invalid.raw,
+      validation_issues: invalid.validation_issues
+    };
     await client.query(
       `INSERT INTO ai_extraction_events
          (room_id, schema_version, event_type, event_fingerprint, evidence_message_ids,
           confidence, payload, disposition, failure_reason, resolved_at)
-       VALUES ($1, '2.0', $2, $3, ARRAY[]::uuid[], NULL, $4::jsonb, 'failed_validation', $5, NOW())
-       ON CONFLICT (room_id, event_fingerprint) DO NOTHING`,
-      [roomId, invalid.event_type, eventFingerprint(roomId, invalid.raw), JSON.stringify(invalid.raw), invalid.issues.join("; ").slice(0, 4000)]
+       VALUES ($1, '2.0', $2, $3, $4::uuid[], NULL, $5::jsonb, 'failed_validation', $6, NOW())
+       ON CONFLICT (room_id, event_fingerprint)
+       DO UPDATE SET evidence_message_ids = EXCLUDED.evidence_message_ids,
+                     payload = EXCLUDED.payload,
+                     failure_reason = EXCLUDED.failure_reason,
+                     disposition = EXCLUDED.disposition,
+                     resolved_at = EXCLUDED.resolved_at,
+                     updated_at = NOW()`,
+      [
+        roomId,
+        invalid.event_type,
+        eventFingerprint(roomId, invalid.raw),
+        evidenceMessageIds,
+        JSON.stringify(diagnosticPayload),
+        invalid.issues.join("; ").slice(0, 4000)
+      ]
     );
   }
 

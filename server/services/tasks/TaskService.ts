@@ -70,7 +70,15 @@ export class TaskService {
     if (!current) return { action: 'unmatched' as const, task: null, reason: 'Target task does not exist in this room' };
 
     const payload = event.payload;
-    const changes: Array<{ field: string; column: string; value: unknown; previous: unknown }> = [];
+    const changes: Array<{ field: string; column: string; value: unknown; previous: unknown; recordFieldActivity?: boolean }> = [];
+    const requestedReopenStatus = payload.status;
+    if (requestedReopenStatus && current.status !== 'completed') {
+      return {
+        action: 'invalid_transition' as const,
+        task: null,
+        reason: `update_task status can reopen only a completed task; current status is ${current.status}`
+      };
+    }
     if ('title' in payload) changes.push({ field: 'title', column: 'title', value: payload.title, previous: current.title });
     if ('description' in payload) changes.push({ field: 'description', column: 'description', value: payload.description, previous: current.description });
     if ('priority' in payload) changes.push({ field: 'priority', column: 'priority', value: payload.priority, previous: current.priority });
@@ -85,11 +93,21 @@ export class TaskService {
       changes.push({ field: 'deadline_timezone', column: 'deadline_timezone', value: payload.deadline?.timezone || null, previous: current.deadline_timezone });
       changes.push({ field: 'deadline_source_text', column: 'deadline_source_text', value: payload.deadline?.source_text || null, previous: current.deadline_source_text });
     }
+    if (requestedReopenStatus) {
+      changes.push({ field: 'status', column: 'status', value: requestedReopenStatus, previous: current.status, recordFieldActivity: false });
+      changes.push({ field: 'completed_at', column: 'completed_at', value: null, previous: current.completed_at, recordFieldActivity: false });
+      changes.push({ field: 'cancelled_at', column: 'cancelled_at', value: null, previous: current.cancelled_at, recordFieldActivity: false });
+      changes.push({ field: 'blocked_at', column: 'blocked_at', value: null, previous: current.blocked_at, recordFieldActivity: false });
+    }
     const values = changes.map(change => change.value);
     const assignments = changes.map((change, index) => `${change.column} = $${index + 1}`);
     values.push(event.target_task_id);
+    const taskIdIndex = values.length;
+    values.push(roomId);
+    const roomIdIndex = values.length;
     const result = await client.query(
-      `UPDATE tasks SET ${assignments.join(', ')}, updated_at = NOW() WHERE id = $${values.length} RETURNING *`,
+      `UPDATE tasks SET ${assignments.join(', ')}, updated_at = NOW()
+       WHERE id = $${taskIdIndex} AND room_id = $${roomIdIndex} RETURNING *`,
       values
     );
     if ('assignee' in payload) {
@@ -100,12 +118,21 @@ export class TaskService {
     }
     await this.recordSourcesStrict(event.target_task_id, event.evidence_message_ids, client);
     for (const change of changes) {
-      if (String(change.previous ?? '') !== String(change.value ?? '')) {
+      if (change.recordFieldActivity !== false && String(change.previous ?? '') !== String(change.value ?? '')) {
         await this.recordActivity(event.target_task_id, 'field_updated', {
           field: change.field, previous_value: change.previous, new_value: change.value,
           evidence_message_ids: event.evidence_message_ids
         }, client);
       }
+    }
+    if (requestedReopenStatus) {
+      await this.recordActivity(event.target_task_id, 'status_updated', {
+        previous_value: current.status,
+        new_value: requestedReopenStatus,
+        reason: 'explicit_reopen_correction',
+        previous_completed_at: current.completed_at || null,
+        evidence_message_ids: event.evidence_message_ids
+      }, client);
     }
     return { action: 'updated' as const, task: result.rows[0] };
   }
@@ -349,7 +376,7 @@ export class TaskService {
     return newTask;
   }
 
-  static async updateStatus(taskId: string, newStatus: string, actorId?: string, client?: any) {
+  static async updateStatus(taskId: string, newStatus: string, roomId: string, actorId?: string, client?: any) {
     const db = client || getDB();
     const validStatuses = ['pending', 'in_progress', 'blocked', 'completed', 'cancelled'];
     if (!validStatuses.includes(newStatus)) {
@@ -358,11 +385,11 @@ export class TaskService {
 
     const result = await db.query(`
       UPDATE tasks SET status = $1, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $2 RETURNING *
-    `, [newStatus, taskId]);
+      WHERE id = $2 AND room_id = $3 RETURNING *
+    `, [newStatus, taskId, roomId]);
 
     if (result.rows.length === 0) {
-      throw new Error(`Task ${taskId} not found`);
+      throw new Error(`Task ${taskId} not found in room ${roomId}`);
     }
 
     const updatedTask = result.rows[0];
@@ -386,67 +413,67 @@ export class TaskService {
     return result.rows;
   }
 
-  static async complete(taskId: string, actorId?: string, client?: any) {
-    return this.updateStatus(taskId, 'completed', actorId, client);
+  static async complete(taskId: string, roomId: string, actorId?: string, client?: any) {
+    return this.updateStatus(taskId, 'completed', roomId, actorId, client);
   }
 
-  static async update(taskId: string, { title, description }: { title: string; description: string }, client?: any) {
+  static async update(taskId: string, { title, description }: { title: string; description: string }, roomId: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(`
       UPDATE tasks SET title = $1, description = $2, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $3 RETURNING *
-    `, [title, description, taskId]);
+      WHERE id = $3 AND room_id = $4 RETURNING *
+    `, [title, description, taskId, roomId]);
 
     if (result.rows.length === 0) {
-      throw new Error(`Task ${taskId} not found`);
+      throw new Error(`Task ${taskId} not found in room ${roomId}`);
     }
     return result.rows[0];
   }
 
-  static async softDelete(taskId: string, actorId?: string, client?: any) {
+  static async softDelete(taskId: string, roomId: string, actorId?: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(`
       UPDATE tasks SET is_deleted = true, deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $1 RETURNING *
-    `, [taskId]);
+      WHERE id = $1 AND room_id = $2 RETURNING *
+    `, [taskId, roomId]);
 
     if (result.rows.length === 0) {
-      throw new Error(`Task ${taskId} not found`);
+      throw new Error(`Task ${taskId} not found in room ${roomId}`);
     }
     return result.rows[0];
   }
 
-  static async restore(taskId: string, actorId?: string, client?: any) {
+  static async restore(taskId: string, roomId: string, actorId?: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(`
       UPDATE tasks SET is_deleted = false, deleted_at = null, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $1 RETURNING *
-    `, [taskId]);
+      WHERE id = $1 AND room_id = $2 RETURNING *
+    `, [taskId, roomId]);
 
     if (result.rows.length === 0) {
-      throw new Error(`Task ${taskId} not found`);
+      throw new Error(`Task ${taskId} not found in room ${roomId}`);
     }
     return result.rows[0];
   }
 
-  static async hardDelete(taskId: string, client?: any) {
+  static async hardDelete(taskId: string, roomId: string, client?: any) {
     const db = client || getDB();
-    const result = await db.query(`DELETE FROM tasks WHERE id = $1 RETURNING *`, [taskId]);
+    const result = await db.query(`DELETE FROM tasks WHERE id = $1 AND room_id = $2 RETURNING *`, [taskId, roomId]);
     if (result.rows.length === 0) {
-      throw new Error(`Task ${taskId} not found`);
+      throw new Error(`Task ${taskId} not found in room ${roomId}`);
     }
     return result.rows[0];
   }
 
-  static async toggleArchive(taskId: string, isArchived: boolean, actorId?: string, client?: any) {
+  static async toggleArchive(taskId: string, isArchived: boolean, roomId: string, actorId?: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(`
       UPDATE tasks SET is_archived = $1, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $2 RETURNING *
-    `, [isArchived, taskId]);
+      WHERE id = $2 AND room_id = $3 RETURNING *
+    `, [isArchived, taskId, roomId]);
 
     if (result.rows.length === 0) {
-      throw new Error(`Task ${taskId} not found`);
+      throw new Error(`Task ${taskId} not found in room ${roomId}`);
     }
     return result.rows[0];
   }

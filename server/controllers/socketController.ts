@@ -12,6 +12,7 @@ import { SummaryBuilder } from "../services/summary/SummaryBuilder.js";
 import { MemoryService } from "../services/memory/MemoryService.js";
 import { DecisionService } from "../services/decisions/DecisionService.js";
 import { logger } from "../utils/logger.js";
+import { RoomAuthorizationService } from "../services/auth/roomAuthorization.service.js";
 
 // ─────────────────────────────────────────────────────────────────────────
 // Structured pipeline logging. Every stage of the AI orchestration emits a
@@ -64,9 +65,11 @@ io.on("connection", (socket) => {
 
   // ─── Room Management ───────────────────────────────────────
   socket.on("join-room", (roomId) => {
-    socket.join(roomId);
-    console.log(`[SOCKET] 🚪 Client ${socket.id} joined room: ${roomId}`);
-    socket.to(roomId).emit("peer-joined", { roomId });
+    const normalizedRoomId = RoomAuthorizationService.normalizeRoomId(roomId);
+    if (!normalizedRoomId) return;
+    socket.join(normalizedRoomId);
+    console.log(`[SOCKET] 🚪 Client ${socket.id} joined room: ${normalizedRoomId}`);
+    socket.to(normalizedRoomId).emit("peer-joined", { roomId: normalizedRoomId });
   });
 
   socket.on("leave-room", (roomId) => {
@@ -117,7 +120,8 @@ io.on("connection", (socket) => {
   socket.on("get_tasks", async ({ roomId }, callback) => {
     console.log(`[SOCKET] 📋 get_tasks requested for room: ${roomId}`);
     try {
-      const tasks = await TaskService.getTasksByRoom(roomId);
+      const authorizedRoomId = RoomAuthorizationService.requireJoinedRoom(socket, roomId);
+      const tasks = await TaskService.getTasksByRoom(authorizedRoomId);
       // Normalize field names
       const normalized = tasks.map(t => ({
         ...t,
@@ -135,12 +139,13 @@ io.on("connection", (socket) => {
   socket.on("update_task_status", async ({ taskId, status, roomId, actorId }) => {
     console.log(`[SOCKET] 🔄 update_task_status: task=${taskId} → ${status}`);
     try {
-      const updatedTask = await TaskService.updateStatus(taskId, status, actorId);
-      io.to(roomId).emit("task_updated", {
+      const authorizedRoomId = RoomAuthorizationService.requireJoinedRoom(socket, roomId);
+      const updatedTask = await TaskService.updateStatus(taskId, status, authorizedRoomId, (socket as any).user?.id);
+      io.to(authorizedRoomId).emit("task_updated", {
         ...updatedTask,
         assignedToName: updatedTask.assigned_to_name || null,
       });
-      MemoryService.triggerBackgroundRebuild(roomId);
+      MemoryService.triggerBackgroundRebuild(authorizedRoomId);
       console.log(`[SOCKET] ✅ task_updated emitted to room ${roomId}`);
     } catch (err) {
       console.error(`[SOCKET] ❌ update_task_status error:`, err.message);
@@ -151,12 +156,13 @@ io.on("connection", (socket) => {
   socket.on("update_task", async ({ taskId, title, description, roomId }) => {
     console.log(`[SOCKET] 📝 update_task: task=${taskId}`);
     try {
-      const updatedTask = await TaskService.update(taskId, { title, description });
-      io.to(roomId).emit("task_updated", {
+      const authorizedRoomId = RoomAuthorizationService.requireJoinedRoom(socket, roomId);
+      const updatedTask = await TaskService.update(taskId, { title, description }, authorizedRoomId);
+      io.to(authorizedRoomId).emit("task_updated", {
         ...updatedTask,
         assignedToName: updatedTask.assigned_to_name || null,
       });
-      MemoryService.triggerBackgroundRebuild(roomId);
+      MemoryService.triggerBackgroundRebuild(authorizedRoomId);
       console.log(`[SOCKET] ✅ task_updated (details) emitted to room ${roomId}`);
     } catch (err) {
       console.error(`[SOCKET] ❌ update_task error:`, err.message);
@@ -168,12 +174,13 @@ io.on("connection", (socket) => {
   socket.on("soft_delete_task", async ({ taskId, roomId, actorId }) => {
     console.log(`[SOCKET] 🗑️ soft_delete_task: task=${taskId} in room=${roomId}`);
     try {
-      const updatedTask = await TaskService.softDelete(taskId, actorId);
-      io.to(roomId).emit("task_updated", {
+      const authorizedRoomId = RoomAuthorizationService.requireJoinedRoom(socket, roomId);
+      const updatedTask = await TaskService.softDelete(taskId, authorizedRoomId, (socket as any).user?.id);
+      io.to(authorizedRoomId).emit("task_updated", {
         ...updatedTask,
         assignedToName: updatedTask.assigned_to_name || null,
       });
-      MemoryService.triggerBackgroundRebuild(roomId);
+      MemoryService.triggerBackgroundRebuild(authorizedRoomId);
       console.log(`[SOCKET] ✅ task_updated (soft deleted) emitted to room ${roomId}`);
     } catch (err) {
       console.error(`[SOCKET] ❌ soft_delete_task error:`, err.message);
@@ -184,12 +191,13 @@ io.on("connection", (socket) => {
   socket.on("restore_task", async ({ taskId, roomId, actorId }) => {
     console.log(`[SOCKET] ♻️ restore_task: task=${taskId} in room=${roomId}`);
     try {
-      const updatedTask = await TaskService.restore(taskId, actorId);
-      io.to(roomId).emit("task_updated", {
+      const authorizedRoomId = RoomAuthorizationService.requireJoinedRoom(socket, roomId);
+      const updatedTask = await TaskService.restore(taskId, authorizedRoomId, (socket as any).user?.id);
+      io.to(authorizedRoomId).emit("task_updated", {
         ...updatedTask,
         assignedToName: updatedTask.assigned_to_name || null,
       });
-      MemoryService.triggerBackgroundRebuild(roomId);
+      MemoryService.triggerBackgroundRebuild(authorizedRoomId);
       console.log(`[SOCKET] ✅ task_updated (restored) emitted to room ${roomId}`);
     } catch (err) {
       console.error(`[SOCKET] ❌ restore_task error:`, err.message);
@@ -200,9 +208,10 @@ io.on("connection", (socket) => {
   socket.on("hard_delete_task", async ({ taskId, roomId }) => {
     console.log(`[SOCKET] 🔥 hard_delete_task: task=${taskId} in room=${roomId}`);
     try {
-      await TaskService.hardDelete(taskId);
-      io.to(roomId).emit("task_deleted", { taskId });
-      MemoryService.triggerBackgroundRebuild(roomId);
+      const authorizedRoomId = RoomAuthorizationService.requireJoinedRoom(socket, roomId);
+      await TaskService.hardDelete(taskId, authorizedRoomId);
+      io.to(authorizedRoomId).emit("task_deleted", { taskId });
+      MemoryService.triggerBackgroundRebuild(authorizedRoomId);
       console.log(`[SOCKET] ✅ task_deleted emitted to room ${roomId}`);
     } catch (err) {
       console.error(`[SOCKET] ❌ hard_delete_task error:`, err.message);
@@ -213,12 +222,13 @@ io.on("connection", (socket) => {
   socket.on("toggle_archive_task", async ({ taskId, isArchived, roomId, actorId }) => {
     console.log(`[SOCKET] 📦 toggle_archive_task: task=${taskId} → archived=${isArchived}`);
     try {
-      const updatedTask = await TaskService.toggleArchive(taskId, isArchived, actorId);
-      io.to(roomId).emit("task_updated", {
+      const authorizedRoomId = RoomAuthorizationService.requireJoinedRoom(socket, roomId);
+      const updatedTask = await TaskService.toggleArchive(taskId, isArchived, authorizedRoomId, (socket as any).user?.id);
+      io.to(authorizedRoomId).emit("task_updated", {
         ...updatedTask,
         assignedToName: updatedTask.assigned_to_name || null,
       });
-      MemoryService.triggerBackgroundRebuild(roomId);
+      MemoryService.triggerBackgroundRebuild(authorizedRoomId);
       console.log(`[SOCKET] ✅ task_updated (archive toggled) emitted to room ${roomId}`);
     } catch (err) {
       console.error(`[SOCKET] ❌ toggle_archive_task error:`, err.message);
@@ -241,7 +251,8 @@ io.on("connection", (socket) => {
 
   socket.on("get_decisions", async ({ roomId }, callback) => {
     try {
-      callback(await DecisionService.getByRoom(roomId, getDB()));
+      const authorizedRoomId = RoomAuthorizationService.requireJoinedRoom(socket, roomId);
+      callback(await DecisionService.getByRoom(authorizedRoomId, getDB()));
     } catch (err: any) {
       console.error(`[SOCKET] get_decisions error:`, err.message);
       callback([]);

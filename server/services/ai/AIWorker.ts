@@ -1,5 +1,5 @@
 import { getDB } from "../../config/db.js";
-import { groq, withGroqRetry } from "../../utils/groqClient.js";
+import { groq, sanitizeProviderErrorMessage, withGroqRetry } from "../../utils/groqClient.js";
 import { GroqPromptManager } from "./GroqPromptManager.js";
 import { GroqJsonParser, GroqPayload } from "./GroqJsonParser.js";
 import { TaskService } from "../tasks/TaskService.js";
@@ -14,6 +14,7 @@ import { DeadlineService } from "./DeadlineService.js";
 import { logger } from "../../utils/logger.js";
 import { Server } from "socket.io";
 import { detectPersona } from "../../ai/router.js";
+import { createHash } from "node:crypto";
 
 function combineAbortSignals(externalSignal?: AbortSignal, timeoutSignal?: AbortSignal): AbortSignal | undefined {
   const signals = [externalSignal, timeoutSignal].filter(Boolean) as AbortSignal[];
@@ -228,7 +229,7 @@ export class AIWorker {
         if (err.name === "AbortError" || err.message?.includes("aborted")) {
           this.logStage("PIPELINE_ABORTED", { roomId });
         } else {
-          this.logStage("PIPELINE_FAILED", { roomId, error: err.message });
+          this.logStage("PIPELINE_FAILED", { roomId, error: sanitizeProviderErrorMessage(err.message) });
           this.scheduleRetry(roomId, message.user_id || null, io, "provider_or_pipeline_failure");
         }
       } finally {
@@ -456,7 +457,7 @@ export class AIWorker {
       const rollingSummary = summaryResult.rows[0]?.content || "";
 
       // 6. Compile prompts
-      const extractionContext = await ExtractionContextBuilder.build(roomId, historicalMessages, candidateMessages, dbClient);
+      const extractionContext = await ExtractionContextBuilder.build(roomId, historicalMessages, candidateMessages, dbClient, rollingSummary);
       const systemPrompt = GroqPromptManager.getSystemPrompt(rollingSummary, extractionContext);
       const userPrompt = GroqPromptManager.formatUserPrompt(historicalMessages, candidateMessages);
 
@@ -495,7 +496,7 @@ export class AIWorker {
             { role: "user", content: userPrompt }
           ],
           temperature: 0.1,
-          response_format: { type: "json_object" },
+          response_format: GroqPromptManager.getResponseFormat() as any,
           max_tokens: 1500
         }, { signal: activeSignal });
       };
@@ -520,6 +521,7 @@ export class AIWorker {
 
       const modelsToTry = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
       let completion;
+      let selectedModel = "";
 
       for (let i = 0; i < modelsToTry.length; i++) {
         const modelName = modelsToTry[i];
@@ -542,11 +544,13 @@ export class AIWorker {
               throw err;
             }
           }, 2);
+          selectedModel = modelName;
           break;
         } catch (err: any) {
           const hasNextModel = i < modelsToTry.length - 1;
           if (hasNextModel && isModelFallbackError(err)) {
-            logger.warn("AI-WORKER", `Model "${modelName}" failed (${err.status || err.message}). Switching to fallback model "${modelsToTry[i + 1]}".`);
+            const failure = err.status || sanitizeProviderErrorMessage(err.message);
+            logger.warn("AI-WORKER", `Model "${modelName}" failed (${failure}). Switching to fallback model "${modelsToTry[i + 1]}".`);
             continue;
           }
           throw err;
@@ -584,25 +588,43 @@ export class AIWorker {
 
       for (const invalid of payload.invalid_events) {
         await ExtractionEventService.quarantineInvalid(roomId, invalid, dbClient);
+        const safeEventType = /^[a-z_]{1,64}$/.test(invalid.event_type) ? invalid.event_type : "unknown";
         this.logStage("AI_EXTRACTION_QUARANTINED", {
           roomId,
           eventIndex: invalid.index,
-          eventType: invalid.event_type,
-          reason: "schema_validation"
+          eventType: safeEventType,
+          reason: "schema_validation",
+          validationIssues: invalid.validation_issues.map(issue => ({
+            code: issue.code,
+            path: issue.path,
+            expected: issue.expected,
+            receivedType: issue.received_type
+          }))
         });
       }
 
-      if (payload.summary) {
-        await dbClient.query(
-          `INSERT INTO summaries (room_id, content, confidence, updated_at)
-           VALUES ($1, $2, $3, NOW())
-           ON CONFLICT (room_id)
-           DO UPDATE SET content = EXCLUDED.content, confidence = EXCLUDED.confidence, updated_at = NOW()`,
-          [roomId, payload.summary, payload.summary_confidence ?? null]
+      if (payload.events.length === 0 && payload.invalid_events.length === 0) {
+        const responseHash = createHash("sha256").update(rawJson).digest("hex");
+        await ExtractionEventService.recordEmptyExtraction(
+          roomId,
+          candidateMessages.map(message => message.id),
+          responseHash,
+          {
+            has_summary: Boolean(payload.summary),
+            model: selectedModel,
+            response_length: rawJson.length,
+            relevance_classification: relevance.classification,
+            relevance_score: relevance.score,
+            relevance_reasons: relevance.reasons
+          },
+          dbClient
         );
-        eventsToEmit.push({
-          eventName: "summary_updated",
-          payload: { roomId, summary: payload.summary, messageId: fallbackSourceId, timestamp, userId }
+        eventsQuarantined++;
+        this.logStage("AI_EXTRACTION_EMPTY_DURABLE", {
+          roomId,
+          candidateMessages: candidateMessages.length,
+          responseHash: responseHash.slice(0, 12),
+          disposition: "needs_review"
         });
       }
 
@@ -689,6 +711,27 @@ export class AIWorker {
         if (accepted) eventsAccepted++; else eventsQuarantined++;
       }
 
+      if (payload.summary && eventsAccepted > 0) {
+        await dbClient.query(
+          `INSERT INTO summaries (room_id, content, confidence, updated_at)
+           VALUES ($1, $2, $3, NOW())
+           ON CONFLICT (room_id)
+           DO UPDATE SET content = EXCLUDED.content, confidence = EXCLUDED.confidence, updated_at = NOW()`,
+          [roomId, payload.summary, payload.summary_confidence ?? null]
+        );
+        eventsToEmit.push({
+          eventName: "summary_updated",
+          payload: { roomId, summary: payload.summary, messageId: fallbackSourceId, timestamp, userId }
+        });
+      } else if (payload.summary) {
+        this.logStage("AI_SUMMARY_SKIPPED", {
+          roomId,
+          reason: "no_accepted_events",
+          proposedEvents: payload.events.length,
+          invalidEvents: payload.invalid_events.length
+        });
+      }
+
       this.logStage('AI_EXTRACTION_EVENTS_PROCESSED', { roomId, proposed: payload.events.length + payload.invalid_events.length, accepted: eventsAccepted, quarantined: eventsQuarantined });
 
       // Advance analyzed and screened watermarks only after accepted or durably quarantined events persist.
@@ -749,7 +792,7 @@ export class AIWorker {
         try {
           io.to(roomId).emit(ev.eventName, ev.payload);
         } catch (socketErr: any) {
-          logger.warn("AI-WORKER", `Socket event emission failed post-commit (${ev.eventName}): ${socketErr.message}`);
+          logger.warn("AI-WORKER", `Socket event emission failed post-commit (${ev.eventName}): ${sanitizeProviderErrorMessage(socketErr.message)}`);
         }
       }
 

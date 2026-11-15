@@ -14,6 +14,7 @@ export interface TaskSnapshot {
   assignee_name: string | null;
   deadline: string | null;
   priority: string;
+  completed_at: string | null;
   recent_activity: Array<{ activity_type: string; metadata: unknown; created_at: string }>;
   source_message_ids: string[];
 }
@@ -63,8 +64,10 @@ export class ExtractionContextBuilder {
     roomId: string,
     historicalMessages: Array<{ id: string }>,
     candidateMessages: Array<{ id: string }>,
-    client: any
+    client: any,
+    rollingSummary = ""
   ): Promise<ExtractionContext> {
+    const contextMessageIds = [...historicalMessages, ...candidateMessages].map(message => message.id);
     const [settingsResult, memberResult, taskResult, decisionResult, pendingResult] = await Promise.all([
       client.query(`SELECT timezone FROM room_ai_settings WHERE room_id = $1`, [roomId]),
       client.query(
@@ -80,8 +83,38 @@ export class ExtractionContextBuilder {
         [roomId]
       ),
       client.query(
-        `SELECT t.id, t.title, t.description, t.status, t.assigned_to_user_id,
-                t.assigned_to_name, t.deadline, t.priority,
+        `WITH active_tasks AS (
+           SELECT t.*, 0 AS context_rank
+           FROM tasks t
+           WHERE t.room_id = $1 AND t.is_deleted = false AND t.is_archived = false
+             AND t.status IN ('pending', 'in_progress', 'blocked')
+           ORDER BY t.updated_at DESC
+           LIMIT 30
+         ), recent_completed_tasks AS (
+           SELECT t.*, 1 AS context_rank
+           FROM tasks t
+           WHERE t.room_id = $1 AND t.is_deleted = false AND t.is_archived = false
+             AND t.status = 'completed'
+           ORDER BY
+             CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM workspace_item_sources recent_source
+                 WHERE recent_source.workspace_item_id = t.id
+                   AND recent_source.item_type = 'task'
+                   AND recent_source.message_id = ANY($2::uuid[])
+               ) THEN 0
+               WHEN $3 <> '' AND lower($3) LIKE '%' || lower(t.title) || '%' THEN 1
+               ELSE 2
+             END,
+             t.updated_at DESC
+           LIMIT 10
+         ), context_tasks AS (
+           SELECT * FROM active_tasks
+           UNION ALL
+           SELECT * FROM recent_completed_tasks
+         )
+         SELECT t.id, t.title, t.description, t.status, t.assigned_to_user_id,
+                t.assigned_to_name, t.deadline, t.priority, t.completed_at,
                 COALESCE((SELECT jsonb_agg(a ORDER BY a.created_at DESC)
                           FROM (SELECT activity_type, metadata, created_at
                                 FROM task_activity WHERE task_id = t.id
@@ -89,11 +122,9 @@ export class ExtractionContextBuilder {
                 COALESCE((SELECT array_agg(s.message_id::text)
                           FROM workspace_item_sources s
                           WHERE s.workspace_item_id = t.id AND s.item_type = 'task'), ARRAY[]::text[]) AS source_message_ids
-         FROM tasks t
-         WHERE t.room_id = $1 AND t.is_deleted = false AND t.is_archived = false
-           AND t.status IN ('pending', 'in_progress', 'blocked')
-         ORDER BY t.updated_at DESC LIMIT 30`,
-        [roomId]
+         FROM context_tasks t
+         ORDER BY t.context_rank ASC, t.updated_at DESC`,
+        [roomId, contextMessageIds, rollingSummary]
       ),
       client.query(
         `SELECT d.id, d.title, d.description, d.state, d.supersedes_decision_id,
@@ -131,6 +162,7 @@ export class ExtractionContextBuilder {
         assignee_name: row.assigned_to_name,
         deadline: row.deadline ? new Date(row.deadline).toISOString() : null,
         priority: row.priority,
+        completed_at: row.completed_at ? new Date(row.completed_at).toISOString() : null,
         recent_activity: row.recent_activity || [],
         source_message_ids: row.source_message_ids || []
       })),

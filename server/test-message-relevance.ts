@@ -386,12 +386,14 @@ test("relevant worker burst calls Groq and advances analyzed and screening curso
   const message = { ...asMessages(["Please deploy the backend by Friday."])[0], sender_name: "Tester", created_at: new Date("2026-01-01T00:00:00Z") };
   const fake = createFakePool({ messages: [message] });
   let groqCalls = 0;
+  let responseFormat: any;
   AIWorker.setTestDependencies({
     pool: fake.pool,
     groqClient: {
-      chat: { completions: { create: async () => {
+      chat: { completions: { create: async (request: any) => {
         groqCalls++;
-        return { choices: [{ message: { content: JSON.stringify({ schema_version: "2.0", events: [] }) } }] };
+        responseFormat = request.response_format;
+        return { choices: [{ message: { content: JSON.stringify({ schema_version: "2.0", events: [], summary: "Task created", summary_confidence: 0.9 }) } }] };
       } } }
     }
   });
@@ -399,8 +401,84 @@ test("relevant worker burst calls Groq and advances analyzed and screening curso
   await AIWorker.processBurst("relevant-room", null, io);
 
   assert.equal(groqCalls, 1);
+  assert.equal(responseFormat.type, "json_schema");
+  assert.equal(responseFormat.json_schema.schema.properties.events.minItems, 1);
+  const emptyDispositionIndex = fake.statements.findIndex(sql => sql.startsWith("INSERT INTO ai_extraction_events") && sql.includes("'empty_extraction'"));
+  const cursorIndex = fake.statements.findIndex(sql => sql.startsWith("INSERT INTO room_ai_cursors (") && sql.includes("last_analyzed_message_id"));
+  assert.ok(emptyDispositionIndex >= 0);
+  assert.ok(cursorIndex > emptyDispositionIndex);
+  assert.match(fake.statements[emptyDispositionIndex], /'needs_review'/);
+  assert.ok(!fake.statements.some(sql => sql.startsWith("INSERT INTO summaries")));
   assert.ok(fake.statements.some(sql => sql.startsWith("INSERT INTO room_ai_cursors (") && sql.includes("last_analyzed_message_id") && sql.includes("last_screened_message_id")));
   assert.ok(fake.statements.includes("COMMIT"));
+});
+
+test("unexpected provider response shape rolls back without advancing the cursor", async () => {
+  const message = { ...asMessages(["I will complete the homepage redesign by Friday."])[0], sender_name: "Tester", created_at: new Date("2026-11-15T06:36:59Z") };
+  const fake = createFakePool({ messages: [message] });
+  AIWorker.setTestDependencies({
+    pool: fake.pool,
+    groqClient: { chat: { completions: { create: async () => ({ choices: [{ message: { content: JSON.stringify({ tasks: [] }) } }] }) } } }
+  });
+
+  await assert.rejects(() => AIWorker.processBurst("unexpected-shape-room", null, io), /Failed to parse Groq response/);
+
+  assert.ok(fake.statements.includes("ROLLBACK"));
+  assert.ok(!fake.statements.some(sql => sql.startsWith("INSERT INTO room_ai_cursors")));
+});
+
+test("model refusal or unusable output rolls back without advancing the cursor", async () => {
+  const message = { ...asMessages(["I will complete the homepage redesign by Friday."])[0], sender_name: "Tester", created_at: new Date("2026-11-15T06:36:59Z") };
+  const fake = createFakePool({ messages: [message] });
+  AIWorker.setTestDependencies({
+    pool: fake.pool,
+    groqClient: { chat: { completions: { create: async () => ({ choices: [{ message: { content: "I cannot comply with this request." } }] }) } } }
+  });
+
+  await assert.rejects(() => AIWorker.processBurst("refusal-room", null, io), /Failed to parse Groq response/);
+  assert.ok(fake.statements.includes("ROLLBACK"));
+  assert.ok(!fake.statements.some(sql => sql.startsWith("INSERT INTO room_ai_cursors")));
+});
+
+test("explicit valid abstention is durable before cursor advancement", async () => {
+  const message = { ...asMessages(["I will handle it."])[0], id: "00000000-0000-4000-8000-000000000071", sender_name: "Tester", created_at: new Date("2026-11-15T06:36:59Z") };
+  const fake = createFakePool({ messages: [message] });
+  AIWorker.setTestDependencies({
+    pool: fake.pool,
+    groqClient: { chat: { completions: { create: async () => ({ choices: [{ message: { content: JSON.stringify({
+      schema_version: "2.0",
+      events: [{ schema_version: "2.0", event_type: "abstain", confidence: 0.9, evidence_message_ids: [message.id], payload: { reason: "ambiguous_target", detail: "No unique task target" } }]
+    }) } }] }) } } }
+  });
+
+  await AIWorker.processBurst("explicit-abstain-room", null, io);
+
+  const abstainIndex = fake.statements.findIndex(sql => sql.startsWith("INSERT INTO ai_extraction_events") && sql.includes("proposed_target_id"));
+  const cursorIndex = fake.statements.findIndex(sql => sql.startsWith("INSERT INTO room_ai_cursors (") && sql.includes("last_analyzed_message_id"));
+  assert.ok(abstainIndex >= 0);
+  assert.ok(cursorIndex > abstainIndex);
+});
+
+test("unusable extraction can be durably recovered on a bounded later attempt", async () => {
+  const message = { ...asMessages(["I will complete the homepage redesign by Friday."])[0], sender_name: "Tester", created_at: new Date("2026-11-15T06:36:59Z") };
+  const fake = createFakePool({ messages: [message] });
+  let calls = 0;
+  AIWorker.setTestDependencies({
+    pool: fake.pool,
+    groqClient: { chat: { completions: { create: async () => {
+      calls++;
+      return { choices: [{ message: { content: calls === 1 ? "refusal" : JSON.stringify({ schema_version: "2.0", events: [] }) } }] };
+    } } } }
+  });
+
+  await assert.rejects(() => AIWorker.processBurst("recovery-after-unusable-room", null, io));
+  const firstCursorCount = fake.statements.filter(sql => sql.startsWith("INSERT INTO room_ai_cursors")).length;
+  await AIWorker.processBurst("recovery-after-unusable-room", null, io);
+
+  assert.equal(firstCursorCount, 0);
+  assert.equal(calls, 2);
+  assert.ok(fake.statements.some(sql => sql.includes("'empty_extraction'") && sql.includes("ON CONFLICT")));
+  assert.ok(fake.statements.some(sql => sql.startsWith("INSERT INTO room_ai_cursors")));
 });
 
 test("exact QA commitments create two distinct sourced tasks and remain idempotent", async () => {
@@ -476,11 +554,13 @@ test("exact QA commitments create two distinct sourced tasks and remain idempote
       providerCalls++;
       return { choices: [{ message: { content: JSON.stringify({
         schema_version: "2.0",
+        summary: "Created two tasks",
+        summary_confidence: 0.95,
         events: [
           {
             schema_version: "2.0", event_type: "create_task", confidence: 0.96,
             evidence_message_ids: [homepageMessage.id],
-            payload: { title: "Complete homepage redesign", description: "Complete the homepage redesign", initial_status: "pending", deadline: { iso: "2026-11-22", precision: "date", timezone: "UTC", source_text: "Friday" } }
+            payload: { title: "Complete homepage redesign", description: "Complete the homepage redesign", initial_status: "pending", deadline: { iso: "2026-11-18T23:59:59Z", precision: "datetime", timezone: "+00:00", source_text: "Friday" } }
           },
           {
             schema_version: "2.0", event_type: "create_task", confidence: 0.95,
@@ -502,6 +582,9 @@ test("exact QA commitments create two distinct sourced tasks and remain idempote
   assert.deepEqual(tasks.map(task => task.deadline), ["2026-11-20T23:59:59+00:00", "2026-11-16T23:59:59+00:00"]);
   assert.equal(statements.filter(statement => statement.startsWith("INSERT INTO workspace_item_sources")).length, 2);
   assert.equal(emitted.filter(name => name === "task_created").length, 2);
+  const lastTaskInsert = statements.map((statement, index) => ({ statement, index })).filter(item => item.statement.startsWith("INSERT INTO tasks")).at(-1)!.index;
+  const summaryInsert = statements.findIndex(statement => statement.startsWith("INSERT INTO summaries"));
+  assert.ok(summaryInsert > lastTaskInsert);
 });
 
 test("Groq failure rolls back without advancing either cursor", async () => {

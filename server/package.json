@@ -11,6 +11,7 @@
     "test:relevance": "node --loader ts-node/esm --test test-message-relevance.ts",
     "test:extraction": "node --loader ts-node/esm --test test-extraction-contract.ts",
     "test:intelligence": "node --loader ts-node/esm --test test-task-intelligence.ts",
+    "test:authorization": "node --loader ts-node/esm --test test-room-authorization.ts",
     "generate:phase2-dataset": "node --loader ts-node/esm scripts/generate-phase2-evaluation.ts",
     "evaluate:phase2": "node --loader ts-node/esm evaluate-phase2.ts",
     "test:phase2": "node --loader ts-node/esm --test test-extraction-contract.ts test-task-intelligence.ts test-phase2-dataset.ts",

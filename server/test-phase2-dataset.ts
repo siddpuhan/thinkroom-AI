@@ -65,10 +65,18 @@ test("locked evaluation gold covers exact targets, evidence, status, assignee, d
 
 test("frontend and Socket.IO retain Phase 2 lifecycle compatibility", () => {
   const workspace = fs.readFileSync(new URL("../src/components/tasks/AITaskWorkspace.jsx", import.meta.url), "utf8");
+  const taskStore = fs.readFileSync(new URL("../src/store/taskStore.ts", import.meta.url), "utf8");
+  const worker = fs.readFileSync(new URL("./services/ai/AIWorker.ts", import.meta.url), "utf8");
   const sockets = fs.readFileSync(new URL("./controllers/socketController.ts", import.meta.url), "utf8");
   for (const token of ['status="blocked"', 'status="cancelled"', '▶ Resume', '↻ Reopen', "decision_created", "decision_updated"]) {
     assert.ok(workspace.includes(token), `workspace missing ${token}`);
   }
   assert.ok(sockets.includes('socket.on("get_decisions"'));
   assert.ok(sockets.includes('socket.on("get_tasks"'));
+  assert.match(worker, /eventName: 'task_updated'/);
+  assert.match(workspace, /socket\.on\('task_updated', handleTaskUpdated\)/);
+  assert.match(workspace, /handleTaskUpdated = \(task\) =>[\s\S]*?upsertTask\(task\)/);
+  assert.match(taskStore, /tasks: \{ \.\.\.prev\.tasks, \[task\.id\]: task \}/);
+  assert.match(workspace, /pendingCount = .*status === 'pending'/);
+  assert.match(workspace, /completedCount = .*status === 'completed'/);
 });

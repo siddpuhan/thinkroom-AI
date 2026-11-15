@@ -54,6 +54,9 @@ const updateTaskPayload = z.object({
   assignee: assigneeSchema.nullable().optional(),
   deadline: deadlineSchema.nullable().optional(),
   priority: taskPrioritySchema.optional(),
+  // Reopening is intentionally narrower than the general status lifecycle:
+  // only an existing completed task may consume these values via update_task.
+  status: z.enum(["pending", "in_progress"]).optional(),
   field_confidence: fieldConfidenceSchema.optional()
 }).strict().refine(value => Object.keys(value).some(key => key !== "field_confidence"), {
   message: "Task update must contain at least one changed field"
@@ -135,6 +138,13 @@ export interface InvalidExtractionEvent {
   index: number;
   event_type: string;
   issues: string[];
+  validation_issues: Array<{
+    code: string;
+    path: string;
+    expected: string;
+    received_type: string;
+    message: string;
+  }>;
   raw: unknown;
 }
 
@@ -158,10 +168,48 @@ export function validateExtractionEnvelope(value: unknown): ValidatedExtractionE
       return;
     }
     const rawRecord = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+    const validationIssues = result.error.issues.map(issue => {
+      const path = issue.path.join(".") || "event";
+      const received = issue.path.reduce<unknown>((current, segment) => {
+        if (!current || typeof current !== "object") return undefined;
+        if (typeof segment === "symbol") return undefined;
+        return (current as Record<string | number, unknown>)[segment];
+      }, raw);
+      const issueRecord = issue as unknown as Record<string, unknown>;
+      const allowedValues = Array.isArray(issueRecord.values) ? issueRecord.values : null;
+      const expected = allowedValues
+        ? allowedValues.map(item => JSON.stringify(item)).join(" | ")
+        : typeof issueRecord.expected === "string"
+          ? issueRecord.expected
+          : issue.code === "too_big" && issueRecord.maximum !== undefined
+            ? `${String(issueRecord.origin || "value")} <= ${String(issueRecord.maximum)}`
+            : issue.code === "too_small" && issueRecord.minimum !== undefined
+              ? `${String(issueRecord.origin || "value")} >= ${String(issueRecord.minimum)}`
+              : issue.code === "invalid_format" && typeof issueRecord.format === "string"
+                ? issueRecord.format
+          : issue.code === "unrecognized_keys"
+            ? "no additional properties"
+            : "valid schema value";
+      const receivedType = received === undefined
+        ? "missing"
+        : received === null
+          ? "null"
+          : Array.isArray(received)
+            ? "array"
+            : typeof received;
+      return {
+        code: issue.code,
+        path,
+        expected,
+        received_type: receivedType,
+        message: issue.message
+      };
+    });
     invalidEvents.push({
       index,
       event_type: typeof rawRecord.event_type === "string" ? rawRecord.event_type : "unknown",
       issues: result.error.issues.map(issue => `${issue.path.join(".") || "event"}: ${issue.message}`),
+      validation_issues: validationIssues,
       raw
     });
   });

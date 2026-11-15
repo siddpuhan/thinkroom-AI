@@ -71,6 +71,46 @@ test("bounded context contains authoritative members, active tasks, and decision
   assert.deepEqual(context.pending_events, []);
 });
 
+test("bounded context preserves active tasks and includes recently referenced completed tasks", async () => {
+  const completedAt = "2026-11-15T11:39:20.652Z";
+  const previousMessageId = "00000000-0000-4000-8000-000000000010";
+  let taskSql = "";
+  let taskValues: unknown[] = [];
+  let call = 0;
+  const client = { query: async (sql: string, values: unknown[] = []) => {
+    call++;
+    if (call === 1) return { rows: [{ timezone: "UTC" }] };
+    if (call === 2) return { rows: [] };
+    if (call === 3) {
+      taskSql = sql.replace(/\s+/g, " ").trim();
+      taskValues = values;
+      return { rows: [{
+        id: taskId, title: "Prepare project documentation for next review meeting", description: null,
+        status: "completed", assigned_to_user_id: userId, assigned_to_name: "Siddharth",
+        deadline: "2026-11-16T23:59:59.000Z", priority: "medium", completed_at: completedAt,
+        recent_activity: [], source_message_ids: [previousMessageId]
+      }] };
+    }
+    return { rows: [] };
+  }};
+  const context = await ExtractionContextBuilder.build(
+    roomId,
+    [{ id: previousMessageId }],
+    [{ id: messageId }],
+    client,
+    "Updated task status to completed."
+  );
+  assert.equal(context.tasks[0].id, taskId);
+  assert.equal(context.tasks[0].status, "completed");
+  assert.equal(context.tasks[0].completed_at, completedAt);
+  assert.deepEqual(context.tasks[0].source_message_ids, [previousMessageId]);
+  assert.match(taskSql, /active_tasks/);
+  assert.match(taskSql, /recent_completed_tasks/);
+  assert.match(taskSql, /LIMIT 30/);
+  assert.match(taskSql, /LIMIT 10/);
+  assert.deepEqual(taskValues[1], [previousMessageId, messageId]);
+});
+
 test("ordinary matching excludes terminal and archived tasks and preserves deadlines", async () => {
   let selectSql = "";
   const client = { query: async (sql: string) => { selectSql = sql.replace(/\s+/g, " "); return { rows: [] }; } };
@@ -119,6 +159,155 @@ test("new explicit commitment is created while an unrelated completed task remai
   assert.equal(completed.title, "Prepare documents for the next meeting");
 });
 
+test("deadline correction updates a completed task without reopening it and appends provenance", async () => {
+  const correctionMessageId = "00000000-0000-4000-8000-000000000011";
+  const originalMessageId = "00000000-0000-4000-8000-000000000012";
+  const completedAt = "2026-11-15T11:39:20.652Z";
+  const sources = new Set([originalMessageId]);
+  const statements: Array<{ sql: string; values: unknown[] }> = [];
+  const current = {
+    id: taskId, room_id: roomId, title: "Prepare project documentation for next review meeting",
+    description: null, status: "completed", completed_at: completedAt,
+    assigned_to_name: "Siddharth", assigned_to_user_id: userId, priority: "medium",
+    deadline: "2026-11-16T23:59:59.000Z", deadline_precision: "date",
+    deadline_timezone: "UTC", deadline_source_text: "Monday"
+  };
+  const client = { query: async (sql: string, values: unknown[] = []) => {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+    statements.push({ sql: normalized, values });
+    if (normalized.startsWith("SELECT * FROM tasks")) return { rows: [current] };
+    if (normalized.startsWith("UPDATE tasks SET")) {
+      return { rows: [{
+        ...current,
+        deadline: values[0], deadline_precision: values[1],
+        deadline_timezone: values[2], deadline_source_text: values[3]
+      }] };
+    }
+    if (normalized.startsWith("INSERT INTO workspace_item_sources")) {
+      sources.add(String(values[1]));
+      return { rows: [] };
+    }
+    return { rows: [] };
+  }};
+  const correction = event({
+    schema_version: "2.0", event_type: "update_task", confidence: 0.99,
+    evidence_message_ids: [correctionMessageId], target_task_id: taskId,
+    payload: {
+      deadline: { iso: "2026-11-20T23:59:59+00:00", precision: "date", timezone: "UTC", source_text: "Friday" }
+    }
+  });
+  const result = await TaskService.applyUpdateEvent(roomId, correction, client);
+  assert.equal(result.action, "updated");
+  assert.equal(result.task.status, "completed");
+  assert.equal(result.task.completed_at, completedAt);
+  assert.equal(result.task.deadline, "2026-11-20T23:59:59+00:00");
+  assert.equal(sources.has(originalMessageId), true);
+  assert.equal(sources.has(correctionMessageId), true);
+  const updateSql = statements.find(item => item.sql.startsWith("UPDATE tasks SET"))!.sql;
+  assert.doesNotMatch(updateSql, /status\s*=/);
+  assert.doesNotMatch(updateSql, /completed_at\s*=/);
+  assert.match(updateSql, /WHERE id = \$5 AND room_id = \$6/);
+});
+
+test("explicit correction reopens the same completed task, updates Friday, and preserves history and provenance", async () => {
+  const correctionMessageId = "00000000-0000-4000-8000-000000000013";
+  const originalMessageId = "00000000-0000-4000-8000-000000000014";
+  const completedAt = "2026-11-15T11:39:20.652Z";
+  const sources = new Set([originalMessageId]);
+  const activities: Array<{ type: string; metadata: any }> = [{ type: "status_updated", metadata: { new_value: "completed" } }];
+  const current: any = {
+    id: taskId, room_id: roomId, title: "Prepare documentation work", status: "completed",
+    completed_at: completedAt, cancelled_at: null, blocked_at: null,
+    deadline: null, deadline_precision: null, deadline_timezone: null, deadline_source_text: null
+  };
+  let insertedTasks = 0;
+  const client = { query: async (sql: string, values: any[] = []) => {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized.startsWith("SELECT * FROM tasks")) return { rows: [current] };
+    if (normalized.startsWith("INSERT INTO tasks")) { insertedTasks++; return { rows: [] }; }
+    if (normalized.startsWith("UPDATE tasks SET")) {
+      const statusIndex = normalized.match(/status = \$(\d+)/)?.[1];
+      const deadlineIndex = normalized.match(/deadline = \$(\d+)/)?.[1];
+      return { rows: [{
+        ...current,
+        status: statusIndex ? values[Number(statusIndex) - 1] : current.status,
+        completed_at: null,
+        deadline: deadlineIndex ? values[Number(deadlineIndex) - 1] : current.deadline
+      }] };
+    }
+    if (normalized.startsWith("INSERT INTO workspace_item_sources")) {
+      sources.add(String(values[1]));
+      return { rows: [] };
+    }
+    if (normalized.startsWith("INSERT INTO task_activity")) {
+      activities.push({ type: String(values[1]), metadata: JSON.parse(String(values[2])) });
+      return { rows: [] };
+    }
+    return { rows: [] };
+  }};
+  const correction = event({
+    schema_version: "2.0", event_type: "update_task", confidence: 0.99,
+    evidence_message_ids: [correctionMessageId], target_task_id: taskId,
+    payload: {
+      status: "pending",
+      deadline: { iso: "2026-11-20T23:59:59+05:30", precision: "date", timezone: "Asia/Calcutta", source_text: "Friday" }
+    }
+  });
+  const result = await TaskService.applyUpdateEvent(roomId, correction, client);
+
+  assert.equal(result.action, "updated");
+  assert.equal(result.task.id, taskId);
+  assert.equal(result.task.status, "pending");
+  assert.equal(result.task.completed_at, null);
+  assert.equal(result.task.deadline, "2026-11-20T23:59:59+05:30");
+  assert.equal(insertedTasks, 0);
+  assert.equal(sources.has(originalMessageId), true);
+  assert.equal(sources.has(correctionMessageId), true);
+  assert.deepEqual(activities[0], { type: "status_updated", metadata: { new_value: "completed" } });
+  const reopenActivity = activities.find(item => item.type === "status_updated" && item.metadata.new_value === "pending");
+  assert.equal(reopenActivity?.metadata.previous_value, "completed");
+  assert.equal(reopenActivity?.metadata.previous_completed_at, completedAt);
+  assert.deepEqual(reopenActivity?.metadata.evidence_message_ids, [correctionMessageId]);
+});
+
+test("explicit resumed-work correction reopens completed task as in_progress", async () => {
+  const current = { id: taskId, room_id: roomId, status: "completed", completed_at: "2026-11-15T11:39:20.652Z" };
+  const client = { query: async (sql: string, values: any[] = []) => {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized.startsWith("SELECT * FROM tasks")) return { rows: [current] };
+    if (normalized.startsWith("UPDATE tasks SET")) return { rows: [{ ...current, status: values[0], completed_at: null }] };
+    return { rows: [] };
+  }};
+  const correction = event({
+    schema_version: "2.0", event_type: "update_task", confidence: 0.99,
+    evidence_message_ids: [messageId], target_task_id: taskId, payload: { status: "in_progress" }
+  });
+  const result = await TaskService.applyUpdateEvent(roomId, correction, client);
+  assert.equal(result.task.status, "in_progress");
+  assert.equal(result.task.completed_at, null);
+});
+
+test("reopen update rejects active and cross-room targets without mutation", async () => {
+  for (const current of [
+    { id: taskId, room_id: roomId, status: "pending" },
+    null
+  ]) {
+    let updates = 0;
+    const client = { query: async (sql: string) => {
+      if (sql.includes("SELECT * FROM tasks")) return { rows: current ? [current] : [] };
+      if (sql.includes("UPDATE tasks SET")) updates++;
+      return { rows: [] };
+    }};
+    const correction = event({
+      schema_version: "2.0", event_type: "update_task", confidence: 0.99,
+      evidence_message_ids: [messageId], target_task_id: taskId, payload: { status: "pending" }
+    });
+    const result = await TaskService.applyUpdateEvent(roomId, correction, client);
+    assert.ok(result.action === "invalid_transition" || result.action === "unmatched");
+    assert.equal(updates, 0);
+  }
+});
+
 test("active duplicate commitment replay is held while a different subject is created", async () => {
   const active = { id: taskId, title: "Submit API testing documentation", assigned_to_name: null, deadline: "2026-11-16T23:59:59Z", status: "pending" };
   let inserts = 0;
@@ -142,6 +331,17 @@ test("date-only Monday output is deterministically normalized from evidence time
     source_text: "Monday"
   });
   assert.equal(DeadlineService.validate(normalized!), null);
+});
+
+test("Friday normalization remains deterministic in UTC and configured non-UTC rooms", () => {
+  assert.deepEqual(
+    DeadlineService.normalizeRelativeDateOnly("Friday", new Date("2026-11-15T11:40:17.331Z"), "UTC"),
+    { iso: "2026-11-20T23:59:59+00:00", precision: "date", timezone: "UTC", source_text: "Friday" }
+  );
+  assert.deepEqual(
+    DeadlineService.normalizeRelativeDateOnly("Friday", new Date("2026-11-15T11:40:17.331Z"), "Asia/Calcutta"),
+    { iso: "2026-11-20T23:59:59+05:30", precision: "date", timezone: "Asia/Calcutta", source_text: "Friday" }
+  );
 });
 
 test("cross-room or missing evidence is rejected instead of reassigned", () => {
@@ -208,6 +408,32 @@ test("accepted evidence can durably resolve an earlier quarantined event", async
   await ExtractionEventService.supersedeResolvedQuarantine(roomId, accepted, client);
   assert.match(statement, /disposition = 'superseded'/);
   assert.match(statement, /evidence_message_ids &&/);
+});
+
+test("empty extraction disposition uses a stable idempotency fingerprint on recovery", async () => {
+  const calls: Array<{ sql: string; values: unknown[] }> = [];
+  const client = { query: async (sql: string, values: unknown[] = []) => {
+    calls.push({ sql: sql.replace(/\s+/g, " ").trim(), values });
+    return { rows: [{ id: "empty-event" }] };
+  }};
+
+  const diagnostics = { has_summary: false, model: "mock-model", response_length: 36, relevance_classification: "relevant", relevance_score: 1, relevance_reasons: ["commitment"] };
+  await ExtractionEventService.recordEmptyExtraction(roomId, [messageId], "response-hash", diagnostics, client);
+  await ExtractionEventService.recordEmptyExtraction(roomId, [messageId], "response-hash", diagnostics, client);
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].values[1], calls[1].values[1]);
+  assert.match(calls[0].sql, /ON CONFLICT \(room_id, event_fingerprint\)/);
+  assert.match(calls[0].sql, /'needs_review'/);
+  assert.deepEqual(JSON.parse(String(calls[0].values[3])), {
+    response_hash: "response-hash",
+    has_summary: false,
+    model: "mock-model",
+    response_length: 36,
+    relevance_classification: "relevant",
+    relevance_score: 1,
+    relevance_reasons: ["commitment"]
+  });
 });
 
 test("assignment resolution requires the exact authenticated user ID and canonical name", () => {
