@@ -11,7 +11,7 @@ export default [
   js.configs.recommended,
   {
     ignores: ['.next/', "dist/**", "scratch/**", "public/**", "node_modules/**"],
-    files: ["src/**/*.{js,jsx,ts,tsx}", "server/**/*.{js,ts}"],
+    files: ["src/**/*.{js,jsx,ts,tsx}", "server/**/*.{js,ts}", "scripts/**/*.{js,ts}"],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: "module",

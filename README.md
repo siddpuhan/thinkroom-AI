@@ -111,10 +111,20 @@ Backend — `server/.env`:
 ### Scripts
 
 ```bash
-pnpm dev                  # frontend dev server (port 3000)
-pnpm build && pnpm start  # production build & serve
-pnpm lint                 # ESLint
-pnpm type-check           # typecheck frontend + server
+pnpm install --frozen-lockfile  # reproducible workspace install (frontend + server)
+pnpm dev                        # frontend dev server (port 3000)
+pnpm build && pnpm start        # production build & serve
+pnpm lint                       # ESLint
+pnpm type-check                 # typecheck frontend + server
+```
+
+Provider-free backend unit tests (when `server/.env` is not present, supply non-production placeholder values for `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `DATABASE_URL`, and `GROQ_API_KEY` because `server/config/env.ts` validates them on import):
+
+```bash
+pnpm --filter thinkroom-ai-backend run test:relevance      # 31 tests
+pnpm --filter thinkroom-ai-backend run test:authorization  # 12 tests
+pnpm --filter thinkroom-ai-backend run test:phase2         # 40 tests
+pnpm --filter thinkroom-ai-backend run test:prefilter      # prefilter smoke check
 ```
 
 ## Project Structure
