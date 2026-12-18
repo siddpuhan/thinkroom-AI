@@ -363,6 +363,61 @@ const connectDB = async () => {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_decisions_room_state_updated ON public.decisions(room_id, state, updated_at DESC);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_extraction_events_room_disposition ON public.ai_extraction_events(room_id, disposition, created_at DESC);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_provider_attempt_budgets_updated ON public.ai_provider_attempt_budgets(updated_at DESC);`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS public.rooms (
+        room_id TEXT PRIMARY KEY,
+        owner_id UUID NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS public.room_members (
+        room_id TEXT NOT NULL,
+        user_id UUID NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (room_id, user_id)
+      );
+    `);
+    await client.query(`ALTER TABLE public.room_members ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'member';`);
+    await client.query(`ALTER TABLE public.room_members ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();`);
+    await client.query(`UPDATE public.room_members SET role = 'member' WHERE role IS NULL OR role NOT IN ('owner', 'member');`);
+    await client.query(`
+      INSERT INTO public.rooms (room_id, owner_id)
+      SELECT DISTINCT ON (rm.room_id) rm.room_id, rm.user_id
+      FROM public.room_members rm
+      WHERE rm.room_id IS NOT NULL AND rm.user_id IS NOT NULL
+      ORDER BY rm.room_id, CASE WHEN rm.role = 'owner' THEN 0 ELSE 1 END, rm.created_at ASC, rm.user_id ASC
+      ON CONFLICT (room_id) DO NOTHING;
+    `);
+    await client.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint c
+          JOIN pg_class t ON t.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = t.relnamespace
+          WHERE n.nspname = 'public' AND t.relname = 'room_members' AND c.conname = 'room_members_room_id_fkey'
+        ) THEN
+          ALTER TABLE public.room_members
+            ADD CONSTRAINT room_members_room_id_fkey
+            FOREIGN KEY (room_id) REFERENCES public.rooms(room_id) ON DELETE CASCADE;
+        END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint c
+          JOIN pg_class t ON t.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = t.relnamespace
+          WHERE n.nspname = 'public' AND t.relname = 'room_members' AND c.conname = 'room_members_role_check'
+        ) THEN
+          ALTER TABLE public.room_members
+            ADD CONSTRAINT room_members_role_check
+            CHECK (role IN ('owner', 'member'));
+        END IF;
+      END $$;
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_room_members_user_id ON public.room_members (user_id);`);
+    await client.query(`ALTER TABLE public.rooms ENABLE ROW LEVEL SECURITY;`);
+    await client.query(`ALTER TABLE public.room_members ENABLE ROW LEVEL SECURITY;`);
     await client.query(`ALTER TABLE public.workspace_item_sources DROP CONSTRAINT IF EXISTS workspace_item_sources_item_type_check;`);
     await client.query(`ALTER TABLE public.workspace_item_sources ADD CONSTRAINT workspace_item_sources_item_type_check CHECK (item_type IN ('task','note','document','decision'));`);
 

@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { RoomAuthorizationService } from './services/auth/roomAuthorization.service.js';
 import { TaskService } from './services/tasks/TaskService.js';
 import { DecisionService } from './services/decisions/DecisionService.js';
+import { DocumentService } from './services/documents/DocumentService.js';
+import { NotesService } from './services/notes/NotesService.js';
+import { createMessageWithDeps, getMessagesWithDeps } from './controllers/messageController.js';
+import { syncUser } from './controllers/userController.js';
+import { AuthService } from './services/auth/auth.service.js';
+import { setupSocket } from './controllers/socketController.js';
 
 const roomA = 'room-a';
 const roomB = 'room-b';
@@ -197,4 +204,490 @@ test('decision supersession scopes both lookup and final mutation to the room', 
   }};
   assert.equal(await DecisionService.supersede(roomB, event, deniedClient), null);
   assert.equal(deniedStatements.length, 1);
+});
+
+const userA = '00000000-0000-4000-8000-0000000000a1';
+const userB = '00000000-0000-4000-8000-0000000000b2';
+const userC = '00000000-0000-4000-8000-0000000000c3';
+const docId = '00000000-0000-4000-8000-000000000201';
+const noteId = '00000000-0000-4000-8000-000000000301';
+
+function createMembershipDB(initialMembers: Array<{ room_id: string; user_id: string; role?: 'owner' | 'member' }>) {
+  const rooms = new Map<string, string>();
+  const members = initialMembers.map((m) => {
+    const role = m.role || (rooms.has(m.room_id) ? 'member' : 'owner');
+    if (!rooms.has(m.room_id)) rooms.set(m.room_id, m.user_id);
+    return { room_id: m.room_id, user_id: m.user_id, role };
+  });
+  const users = [
+    { id: userA, email: 'a@example.com', name: 'Alice' },
+    { id: userB, email: 'b@example.com', name: 'Bob' },
+    { id: userC, email: 'c@example.com', name: 'Charlie' },
+  ];
+  const insertedMessages: any[] = [];
+  return {
+    rooms,
+    members,
+    insertedMessages,
+    async query(sql: string, values: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.startsWith('WITH claimed AS')) {
+        const [r, u] = values as [string, string];
+        let created = false;
+        if (!rooms.has(r)) {
+          rooms.set(r, u);
+          members.push({ room_id: r, user_id: u, role: 'owner' });
+          created = true;
+        }
+        const existing = members.find(m => m.room_id === r && m.user_id === u);
+        return { rows: [{ role: existing?.role || null, created }] };
+      }
+      if (normalized.startsWith('SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2')) {
+        const [r, u] = values;
+        return { rows: members.some(m => m.room_id === r && m.user_id === u) ? [{ '?column?': 1 }] : [] };
+      }
+      if (normalized.startsWith('SELECT role FROM room_members WHERE room_id = $1 AND user_id = $2')) {
+        const [r, u] = values;
+        const found = members.find(m => m.room_id === r && m.user_id === u);
+        return { rows: found ? [{ role: found.role }] : [] };
+      }
+      if (normalized.startsWith('SELECT id, email, name FROM users WHERE id = $1')) {
+        const found = users.find(u => u.id === values[0]);
+        return { rows: found ? [found] : [] };
+      }
+      if (normalized.startsWith('SELECT id, email, name FROM users WHERE LOWER(email) = LOWER($1)')) {
+        const target = String(values[0]).toLowerCase();
+        const found = users.find(u => u.email.toLowerCase() === target);
+        return { rows: found ? [found] : [] };
+      }
+      if (normalized.startsWith('INSERT INTO room_members')) {
+        const [r, u] = values as [string, string];
+        let existing = members.find(m => m.room_id === r && m.user_id === u);
+        if (!existing) {
+          existing = { room_id: r, user_id: u, role: 'member' };
+          members.push(existing);
+        }
+        return { rows: [{ role: existing.role }] };
+      }
+      if (normalized.startsWith('SELECT rm.user_id, rm.role, u.email, u.name FROM room_members rm')) {
+        const [r] = values;
+        return {
+          rows: members
+            .filter(m => m.room_id === r)
+            .map(m => {
+              const u = users.find(user => user.id === m.user_id);
+              return { user_id: m.user_id, role: m.role, email: u?.email || null, name: u?.name || null };
+            })
+        };
+      }
+      if (normalized.startsWith('INSERT INTO messages')) {
+        const row = {
+          id: values.length === 6 ? values[0] : messageId,
+          text: values[values.length === 6 ? 1 : 0],
+          sender_id: values[values.length === 6 ? 2 : 1],
+          sender_name: values[values.length === 6 ? 3 : 2],
+          room_id: values[values.length === 6 ? 4 : 3],
+          created_at: new Date('2026-12-18T00:00:00.000Z'),
+        };
+        insertedMessages.push(row);
+        return { rows: [row] };
+      }
+      if (normalized.startsWith('SELECT id, text, sender_id, sender_name, room_id, created_at FROM messages WHERE id = $1 AND room_id = $2 AND sender_id = $3')) {
+        const [id, r, u] = values;
+        return { rows: insertedMessages.filter(m => m.id === id && m.room_id === r && m.sender_id === u) };
+      }
+      if (normalized.startsWith('SELECT id, text, sender_id, sender_name, room_id, created_at FROM messages WHERE room_id = $1')) {
+        return { rows: insertedMessages.filter(m => m.room_id === values[0]) };
+      }
+      if (normalized.startsWith('SELECT * FROM tasks WHERE room_id = $1')) {
+        return { rows: [{ id: taskId, room_id: values[0], title: 'Scoped task', assigned_to_name: null }] };
+      }
+      if (normalized.startsWith('SELECT * FROM documents WHERE room_id = $1')) {
+        return { rows: [{ id: docId, room_id: values[0], title: 'Scoped doc' }] };
+      }
+      if (normalized.startsWith('SELECT * FROM notes WHERE room_id = $1')) {
+        return { rows: [{ id: noteId, room_id: values[0], title: 'Scoped note' }] };
+      }
+      if (normalized.startsWith('SELECT * FROM decisions WHERE room_id = $1')) {
+        return { rows: [{ id: decisionId, room_id: values[0], title: 'Scoped decision' }] };
+      }
+      return { rows: [] };
+    }
+  };
+}
+
+function mockRes() {
+  const res: any = { statusCode: 200, body: null };
+  res.status = (code: number) => { res.statusCode = code; return res; };
+  res.json = (payload: any) => { res.body = payload; return res; };
+  return res;
+}
+
+test('room membership enforces atomic join, owner invite, nonmember rejection, and invalid IDs', async () => {
+  const db = createMembershipDB([{ room_id: roomA, user_id: userA, role: 'owner' }]);
+
+  const joinedA = await RoomAuthorizationService.joinRoom(userA, roomA, db);
+  assert.equal(joinedA.roomId, roomA);
+  assert.equal(joinedA.role, 'owner');
+  await assert.rejects(RoomAuthorizationService.joinRoom(userB, roomA, db), /Unauthorized room access/);
+  await assert.rejects(RoomAuthorizationService.requireRoomMember(userB, roomA, db), /Unauthorized room access/);
+
+  // Concurrent first-room creation: only one caller claims ownership; the other is rejected
+  const raceResults = await Promise.allSettled([
+    RoomAuthorizationService.joinRoom(userB, 'room-race', db),
+    RoomAuthorizationService.joinRoom(userC, 'room-race', db),
+  ]);
+  const fulfilled = raceResults.filter((r) => r.status === 'fulfilled');
+  const rejected = raceResults.filter((r) => r.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal((fulfilled[0] as PromiseFulfilledResult<any>).value.role, 'owner');
+
+  // Owner invites teammate by verified email; invited member can join, non-owner cannot invite, uninvited cannot join
+  const invited = await RoomAuthorizationService.inviteMember(userA, roomA, 'b@example.com', db);
+  assert.equal(invited.userId, userB);
+  assert.equal(invited.role, 'member');
+
+  const joinedB = await RoomAuthorizationService.joinRoom(userB, roomA, db);
+  assert.equal(joinedB.roomId, roomA);
+  assert.equal(joinedB.role, 'member');
+
+  await assert.rejects(
+    RoomAuthorizationService.inviteMember(userB, roomA, 'c@example.com', db),
+    /Only the room owner can invite teammates/
+  );
+  await assert.rejects(RoomAuthorizationService.joinRoom(userC, roomA, db), /Unauthorized room access/);
+
+  const memberList = await RoomAuthorizationService.getRoomMembers(userB, roomA, db);
+  assert.equal(memberList.length, 2);
+
+  // Invalid IDs and missing userId are rejected
+  await assert.rejects(RoomAuthorizationService.requireRoomMember('', roomA, db), /Unauthorized room access/);
+  await assert.rejects(RoomAuthorizationService.requireRoomMember(userA, '   ', db), /Unauthorized room access/);
+  await assert.rejects(RoomAuthorizationService.requireRoomMember(userA, 'bad\nroom', db), /Unauthorized room access/);
+  assert.equal(RoomAuthorizationService.isValidUuid('not-a-uuid'), false);
+  assert.equal(RoomAuthorizationService.isValidUuid(taskId), true);
+});
+
+test('HTTP message routes verify identity, block nonmembers, and never enqueue unauthorized AI work', async () => {
+  const db = createMembershipDB([{ room_id: roomA, user_id: userA }]);
+  let aiEnqueued = 0;
+  const enqueueAI = (() => { aiEnqueued++; }) as any;
+  const fakeApp = { get: () => ({ to: () => ({ emit: () => {} }) }) };
+
+  // Member posts to roomA; spoofed sender_id in body is ignored in favor of req.user.id
+  const okPostRes = mockRes();
+  await createMessageWithDeps(
+    {
+      user: { id: userA, email: 'a@example.com' },
+      body: { text: 'Please deploy by Friday', sender_id: userB, room_id: roomA },
+      app: fakeApp
+    },
+    okPostRes,
+    { db, enqueueAI }
+  );
+  assert.equal(okPostRes.statusCode, 201);
+  assert.equal(okPostRes.body.data.sender_id, userA);
+  assert.equal(aiEnqueued, 1);
+
+  // Member reads roomA
+  const okGetRes = mockRes();
+  await getMessagesWithDeps({ user: { id: userA }, query: { roomId: roomA } }, okGetRes, { db });
+  assert.equal(okGetRes.statusCode, 200);
+  assert.equal(okGetRes.body.count, 1);
+
+  // Nonmember cannot post to roomA and NEVER reaches AI enqueue
+  const deniedPostRes = mockRes();
+  await createMessageWithDeps(
+    {
+      user: { id: userB, email: 'b@example.com' },
+      body: { text: 'Hijack AI', room_id: roomA },
+      app: fakeApp
+    },
+    deniedPostRes,
+    { db, enqueueAI }
+  );
+  assert.equal(deniedPostRes.statusCode, 403);
+  assert.equal(aiEnqueued, 1);
+
+  // Nonmember cannot read roomA
+  const deniedGetRes = mockRes();
+  await getMessagesWithDeps({ user: { id: userB }, query: { roomId: roomA } }, deniedGetRes, { db });
+  assert.equal(deniedGetRes.statusCode, 403);
+
+  // Missing auth and invalid IDs are rejected
+  const unauthRes = mockRes();
+  await createMessageWithDeps({ body: { text: 'Hi', room_id: roomA }, app: fakeApp }, unauthRes, { db, enqueueAI });
+  assert.equal(unauthRes.statusCode, 401);
+
+  const badIdRes = mockRes();
+  await createMessageWithDeps({ user: { id: userA }, body: { id: 'bad-id', text: 'Hi', room_id: roomA }, app: fakeApp }, badIdRes, { db, enqueueAI });
+  assert.equal(badIdRes.statusCode, 400);
+});
+
+test('user sync uses verified identity and rejects unauthenticated requests', async () => {
+  const unauthRes = mockRes();
+  await syncUser({ body: { id: userB, name: 'Spoof' } }, unauthRes);
+  assert.equal(unauthRes.statusCode, 401);
+
+  const origSync = AuthService.syncUser;
+  let syncedId = '';
+  AuthService.syncUser = async (id: string, name: string, email: string) => {
+    syncedId = id;
+    return { id, name, email } as any;
+  };
+  try {
+    const okRes = mockRes();
+    await syncUser({ user: { id: userA, email: 'a@example.com' }, body: { id: userB, name: 'Alice' } }, okRes);
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(syncedId, userA);
+  } finally {
+    AuthService.syncUser = origSync;
+  }
+});
+
+test('DocumentService and NotesService reject cross-room mutations even when roomA is supplied for roomB resource', async () => {
+  const makeScopedClient = (expectedId: string, expectedRoom: string) => ({
+    async query(_sql: string, values: unknown[] = []) {
+      return values.includes(expectedId) && values.includes(expectedRoom)
+        ? { rows: [{ id: expectedId, room_id: expectedRoom }] }
+        : { rows: [] };
+    }
+  });
+
+  const docClient = makeScopedClient(docId, roomB);
+  await assert.rejects(DocumentService.softDelete(docId, roomA, docClient), /not found in room room-a/);
+  await assert.rejects(DocumentService.restore(docId, roomA, docClient), /not found in room room-a/);
+  await assert.rejects(DocumentService.hardDelete(docId, roomA, docClient), /not found in room room-a/);
+  await assert.rejects(DocumentService.toggleArchive(docId, true, roomA, docClient), /not found in room room-a/);
+  await assert.rejects(DocumentService.update(docId, { title: 'Hacked' }, roomA, docClient), /not found in room room-a/);
+
+  const noteClient = makeScopedClient(noteId, roomB);
+  await assert.rejects(NotesService.softDelete(noteId, roomA, noteClient), /not found in room room-a/);
+  await assert.rejects(NotesService.restore(noteId, roomA, noteClient), /not found in room room-a/);
+  await assert.rejects(NotesService.hardDelete(noteId, roomA, noteClient), /not found in room room-a/);
+  await assert.rejects(NotesService.toggleArchive(noteId, true, roomA, noteClient), /not found in room room-a/);
+});
+
+test('dev mock token is rejected unless NODE_ENV=development and ENABLE_DEV_MOCK_TOKEN=true', async () => {
+  const prevEnv = process.env.NODE_ENV;
+  const prevFlag = process.env.ENABLE_DEV_MOCK_TOKEN;
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.ENABLE_DEV_MOCK_TOKEN;
+    await assert.rejects(AuthService.verifySocketToken('mock-development-token'), /Invalid or expired token/);
+
+    process.env.NODE_ENV = 'development';
+    delete process.env.ENABLE_DEV_MOCK_TOKEN;
+    await assert.rejects(AuthService.verifySocketToken('mock-development-token'), /Invalid or expired token/);
+
+    process.env.ENABLE_DEV_MOCK_TOKEN = 'true';
+    const user = await AuthService.verifySocketToken('mock-development-token');
+    assert.equal(user.email, 'mock-dev@example.com');
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+    if (prevFlag === undefined) delete process.env.ENABLE_DEV_MOCK_TOKEN;
+    else process.env.ENABLE_DEV_MOCK_TOKEN = prevFlag;
+  }
+});
+
+test('Socket.IO enforces room authorization across join, messaging, reads, reconnect, and room switching', async () => {
+  const db = createMembershipDB([
+    { room_id: roomA, user_id: userA },
+    { room_id: roomB, user_id: userB },
+  ]);
+
+  const middlewares: Array<(socket: any, next: (err?: Error) => void) => Promise<void>> = [];
+  let connectionHandler: ((socket: any) => void) | null = null;
+  const emittedToRooms: Array<{ room: string; event: string; payload: any }> = [];
+  let aiEnqueued = 0;
+
+  const fakeIo: any = {
+    use(fn: any) { middlewares.push(fn); },
+    on(event: string, fn: any) { if (event === 'connection') connectionHandler = fn; },
+    to(room: string) {
+      return {
+        emit(event: string, payload: any) {
+          emittedToRooms.push({ room, event, payload });
+        }
+      };
+    }
+  };
+
+  setupSocket(fakeIo, {
+    db,
+    verifyToken: async (token: string) => {
+      if (token === 'token-a') return { id: userA, email: 'a@example.com', full_name: 'Alice' };
+      if (token === 'token-b') return { id: userB, email: 'b@example.com', full_name: 'Bob' };
+      throw new Error('Invalid token');
+    },
+    enqueueAI: (() => { aiEnqueued++; }) as any,
+  });
+
+  function createFakeSocket(id: string, token?: string) {
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const rooms = new Set<string>([id]);
+    const selfEvents: Array<{ event: string; payload: any }> = [];
+    const sock: any = {
+      id,
+      handshake: { auth: token ? { token } : {} },
+      rooms,
+      selfEvents,
+      on(event: string, fn: any) { handlers.set(event, fn); },
+      async join(room: string) { rooms.add(room); },
+      leave(room: string) { rooms.delete(room); },
+      emit(event: string, payload: any) { selfEvents.push({ event, payload }); },
+      to(room: string) {
+        return {
+          emit(event: string, payload: any) {
+            emittedToRooms.push({ room, event, payload });
+          }
+        };
+      },
+      async trigger(event: string, ...args: any[]) {
+        const fn = handlers.get(event);
+        if (fn) return fn(...args);
+      }
+    };
+    return sock;
+  }
+
+  // Missing token is rejected by middleware
+  const unauthSocket = createFakeSocket('s-unauth');
+  let authErr: Error | undefined;
+  await middlewares[0](unauthSocket, (err) => { authErr = err; });
+  assert.match(authErr?.message || '', /Missing token/);
+
+  // Connect User A and User B
+  const socketA = createFakeSocket('s-a', 'token-a');
+  await middlewares[0](socketA, (err) => assert.ifError(err));
+  connectionHandler!(socketA);
+
+  const socketB = createFakeSocket('s-b', 'token-b');
+  await middlewares[0](socketB, (err) => assert.ifError(err));
+  connectionHandler!(socketB);
+
+  // User A joins roomA; unpersisted or fabricated message IDs are rejected before broadcast or AI enqueue
+  let joinResA: any;
+  await socketA.trigger('join-room', roomA, (res: any) => { joinResA = res; });
+  assert.equal(joinResA.success, true);
+
+  await socketA.trigger('send_message', { roomId: roomA, message: { id: 'not-a-uuid', text: 'Spoof' } });
+  assert.equal(aiEnqueued, 0);
+
+  await socketA.trigger('send_message', { roomId: roomA, message: { id: messageId, text: 'Unpersisted spoof' } });
+  assert.equal(aiEnqueued, 0);
+
+  // Persist message in roomA by userA, then socket send_message succeeds using persisted row
+  db.insertedMessages.push({
+    id: messageId,
+    text: 'Build auth by Friday',
+    sender_id: userA,
+    sender_name: 'Alice',
+    room_id: roomA,
+    created_at: new Date('2026-12-18T00:00:00.000Z'),
+  });
+
+  await socketA.trigger('send_message', { roomId: roomA, message: { id: messageId, text: 'Client tampered text', sender_id: userB } });
+  assert.equal(aiEnqueued, 1);
+  assert.equal(emittedToRooms.at(-1)?.payload.sender_id, userA);
+  assert.equal(emittedToRooms.at(-1)?.payload.text, 'Build auth by Friday');
+
+  // Cross-room message ID in roomB cannot be replayed via roomA
+  const roomBMessageId = '00000000-0000-4000-8000-000000000999';
+  db.insertedMessages.push({
+    id: roomBMessageId,
+    text: 'Secret room B message',
+    sender_id: userB,
+    sender_name: 'Bob',
+    room_id: roomB,
+    created_at: new Date('2026-12-18T00:00:00.000Z'),
+  });
+  await socketA.trigger('send_message', { roomId: roomA, message: { id: roomBMessageId, text: 'Replay' } });
+  assert.equal(aiEnqueued, 1);
+
+  let tasksA: any[] = [];
+  await socketA.trigger('get_tasks', { roomId: roomA }, (rows: any[]) => { tasksA = rows; });
+  assert.equal(tasksA.length, 1);
+
+  // User B cannot join roomA, send messages to roomA, or read roomA data
+  let joinResB: any;
+  await socketB.trigger('join-room', roomA, (res: any) => { joinResB = res; });
+  assert.equal(joinResB.success, false);
+  assert.equal(socketB.rooms.has(roomA), false);
+
+  await socketB.trigger('send_message', { roomId: roomA, message: { text: 'Unauthorized AI trigger' } });
+  assert.equal(aiEnqueued, 1);
+
+  let tasksB: any[] = [{ stale: true }];
+  await socketB.trigger('get_tasks', { roomId: roomA }, (rows: any[]) => { tasksB = rows; });
+  assert.deepEqual(tasksB, []);
+
+  let docsB: any[] = [{ stale: true }];
+  await socketB.trigger('get_documents', { roomId: roomA }, (rows: any[]) => { docsB = rows; });
+  assert.deepEqual(docsB, []);
+
+  let notesB: any[] = [{ stale: true }];
+  await socketB.trigger('get_notes', { roomId: roomA }, (rows: any[]) => { notesB = rows; });
+  assert.deepEqual(notesB, []);
+
+  // Room switching & reconnect do not bypass access checks
+  await socketA.trigger('leave-room', roomA);
+  assert.equal(socketA.rooms.has(roomA), false);
+  await socketA.trigger('send_message', { roomId: roomA, message: { text: 'After leave' } });
+  assert.equal(aiEnqueued, 1);
+
+  let switchRes: any;
+  await socketA.trigger('join-room', roomB, (res: any) => { switchRes = res; });
+  assert.equal(switchRes.success, false);
+  assert.equal(socketA.rooms.has(roomB), false);
+});
+
+test('migration 0009 replaces broad *_all_authenticated RLS policies with non-recursive room_members isolation', () => {
+  const migrationSql = fs.readFileSync(new URL('../supabase/migrations/0009_room_members.sql', import.meta.url), 'utf8');
+  assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS public\.rooms/);
+  assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS public\.room_members/);
+  assert.match(migrationSql, /CREATE OR REPLACE FUNCTION public\.is_room_member\(target_room_id TEXT\)/);
+  assert.match(migrationSql, /SECURITY DEFINER/);
+  assert.match(migrationSql, /CREATE POLICY "room_members_select_self" ON public\.room_members\s+FOR SELECT TO authenticated\s+USING \(user_id = auth\.uid\(\)\)/);
+
+  for (const policyName of [
+    'messages_all_authenticated',
+    'tasks_all_authenticated',
+    'task_activity_all_authenticated',
+    'task_assignments_all_authenticated',
+    'documents_all_authenticated',
+    'notes_all_authenticated',
+    'summaries_all_authenticated',
+    'decisions_all_authenticated',
+  ]) {
+    assert.ok(migrationSql.includes(`DROP POLICY IF EXISTS "${policyName}"`), `missing drop for ${policyName}`);
+  }
+});
+
+test('migration 0009 and db.ts safely upgrade an existing room_members table before adding constraints', () => {
+  const migrationSql = fs.readFileSync(new URL('../supabase/migrations/0009_room_members.sql', import.meta.url), 'utf8');
+  const runtimeSql = fs.readFileSync(new URL('./config/db.ts', import.meta.url), 'utf8');
+
+  const roleAddIdx = migrationSql.indexOf('ALTER TABLE public.room_members ADD COLUMN IF NOT EXISTS role');
+  const roleNormIdx = migrationSql.indexOf("SET role = 'member'");
+  const roomsBackfillFromMembersIdx = migrationSql.indexOf('FROM public.room_members rm');
+  const roomsBackfillFromMessagesIdx = migrationSql.indexOf('FROM public.messages m');
+  const orphanDeleteIdx = migrationSql.indexOf('DELETE FROM public.room_members rm');
+  const fkConstraintIdx = migrationSql.indexOf('ADD CONSTRAINT room_members_room_id_fkey');
+  const roleConstraintIdx = migrationSql.indexOf('ADD CONSTRAINT room_members_role_check');
+
+  assert.ok(roleAddIdx > 0 && roleNormIdx > roleAddIdx);
+  assert.ok(roomsBackfillFromMembersIdx > roleNormIdx);
+  assert.ok(roomsBackfillFromMessagesIdx > roomsBackfillFromMembersIdx);
+  assert.ok(orphanDeleteIdx > roomsBackfillFromMessagesIdx);
+  assert.ok(fkConstraintIdx > orphanDeleteIdx);
+  assert.ok(roleConstraintIdx > roleNormIdx);
+
+  // Both migration and runtime bootstrap guard FK and CHECK constraints via pg_constraint
+  for (const sql of [migrationSql, runtimeSql]) {
+    assert.ok(sql.includes('room_members_room_id_fkey'));
+    assert.ok(sql.includes('room_members_role_check'));
+    assert.ok(sql.includes('pg_constraint'));
+  }
 });

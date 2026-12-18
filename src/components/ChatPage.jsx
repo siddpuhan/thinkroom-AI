@@ -98,6 +98,10 @@ export default function ChatPage() {
   const currentUserIdRef = useRef(currentUserId);
   const currentUserNameRef = useRef('Anonymous');
   const currentUserEmailRef = useRef(null);
+  const [roomJoinFeedback, setRoomJoinFeedback] = useState(null);
+  const [roomRole, setRoomRole] = useState(null);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteFeedback, setInviteFeedback] = useState(null);
 
   useEffect(() => {
     if (user) {
@@ -208,7 +212,11 @@ export default function ChatPage() {
         setShowMemoryDebug(prev => !prev);
         if (!showMemoryDebug && activeRoomRef.current) {
           try {
-            const res = await fetch(`${API_BASE_URL}/api/memory/${activeRoomRef.current}`);
+            const { data: { session } } = await supabase.auth.getSession();
+            const token = session?.access_token ?? null;
+            const res = await fetch(`${API_BASE_URL}/api/memory/${encodeURIComponent(activeRoomRef.current)}`, {
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+            });
             const data = await res.json();
             if (data.success) {
               setMemoryDebugInfo(data);
@@ -221,7 +229,7 @@ export default function ChatPage() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showMemoryDebug, activeRoom]);
+  }, [showMemoryDebug, activeRoom, supabase]);
 
    useEffect(() => {
       const savedRoom = localStorage.getItem("roomId");
@@ -670,23 +678,91 @@ useEffect(() => {
     }
   };
 
-   const handleJoinRoom = () => {
+   const handleJoinRoom = async () => {
      const roomId = roomInput.trim();
-     if (!roomId || !socketRef.current) {
+     if (!roomId) {
+       setRoomJoinFeedback({ type: 'error', text: 'Enter a valid room ID.' });
        return;
      }
 
-     if (activeRoomRef.current) {
-       socketRef.current.emit("leave-room", activeRoomRef.current);
-     }
+     setRoomJoinFeedback(null);
+     setInviteFeedback(null);
 
-     console.log('Joining room:', roomId);
-     activeRoomRef.current = roomId;
-     setMessages([]);
-     setActiveRoom(roomId);
-     (typeof window !== "undefined" ? localStorage.setItem.bind(localStorage) : () => {})("roomId", roomId);
-     socketRef.current.emit('join-room', roomId);
+     try {
+       const { data: { session } } = await supabase.auth.getSession();
+       const token = session?.access_token ?? null;
+       const res = await fetch(`${API_BASE_URL}/api/rooms/join`, {
+         method: 'POST',
+         headers: {
+           'Content-Type': 'application/json',
+           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+         },
+         body: JSON.stringify({ roomId }),
+       });
+       const payload = await res.json().catch(() => ({}));
+       if (!res.ok || !payload.success) {
+         setRoomJoinFeedback({
+           type: 'error',
+           text: payload.message || 'Access denied: you are not authorized to join this room.',
+         });
+         return;
+       }
+
+       if (activeRoomRef.current && socketRef.current) {
+         socketRef.current.emit("leave-room", activeRoomRef.current);
+       }
+
+       setRoomRole(payload.role || 'member');
+       setRoomJoinFeedback({
+         type: 'success',
+         text: payload.created ? `Created and joined "${roomId}" as owner.` : `Joined "${roomId}".`,
+       });
+       activeRoomRef.current = roomId;
+       setMessages([]);
+       setActiveRoom(roomId);
+       (typeof window !== "undefined" ? localStorage.setItem.bind(localStorage) : () => {})("roomId", roomId);
+       if (socketRef.current) {
+         socketRef.current.emit('join-room', roomId, (ack) => {
+           if (ack && ack.success === false) {
+             setRoomJoinFeedback({ type: 'error', text: ack.error || 'Unauthorized room access.' });
+           }
+         });
+       }
+     } catch {
+       setRoomJoinFeedback({ type: 'error', text: 'Could not verify room access. Check backend connection.' });
+     }
    };
+
+  const handleInviteTeammate = async (e) => {
+    e?.preventDefault?.();
+    const email = inviteEmail.trim();
+    if (!activeRoom || !email) {
+      setInviteFeedback({ type: 'error', text: 'Enter a teammate email.' });
+      return;
+    }
+    setInviteFeedback(null);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token ?? null;
+      const res = await fetch(`${API_BASE_URL}/api/rooms/${encodeURIComponent(activeRoom)}/members`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ email }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok || !payload.success) {
+        setInviteFeedback({ type: 'error', text: payload.message || 'Failed to invite teammate.' });
+        return;
+      }
+      setInviteEmail('');
+      setInviteFeedback({ type: 'success', text: `Invited ${payload.data?.email || email} to ${activeRoom}.` });
+    } catch {
+      setInviteFeedback({ type: 'error', text: 'Failed to invite teammate.' });
+    }
+  };
 
   const handleLeaveRoom = () => {
     if (activeRoomRef.current && socketRef.current) {
@@ -694,6 +770,9 @@ useEffect(() => {
     }
     activeRoomRef.current = '';
     setActiveRoom('');
+    setRoomRole(null);
+    setRoomJoinFeedback(null);
+    setInviteFeedback(null);
     setRoomInput('');
     setMessages([]);
     (typeof window !== "undefined" ? localStorage.removeItem.bind(localStorage) : () => {})("roomId");
@@ -833,6 +912,26 @@ useEffect(() => {
                   {queuedCount} queued
                 </span>
               )}
+              {roomRole === 'owner' && (
+                <form onSubmit={handleInviteTeammate} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginLeft: 'auto' }}>
+                  <input
+                    type="email"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="Invite teammate email"
+                    aria-label="Invite teammate email"
+                    style={{ fontSize: '12px', padding: '4px 8px', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.16)', background: 'transparent', color: 'inherit' }}
+                  />
+                  <button type="submit" className="cmd-pill" style={{ cursor: 'pointer' }}>
+                    Invite
+                  </button>
+                  {inviteFeedback && (
+                    <span style={{ fontSize: '12px', color: inviteFeedback.type === 'error' ? '#f87171' : '#4ade80' }}>
+                      {inviteFeedback.text}
+                    </span>
+                  )}
+                </form>
+              )}
             </div>
           )}
         </header>
@@ -858,6 +957,18 @@ useEffect(() => {
                     Join Room
                   </button>
                 </div>
+                {roomJoinFeedback && (
+                  <p
+                    role="status"
+                    style={{
+                      marginTop: '10px',
+                      fontSize: '13px',
+                      color: roomJoinFeedback.type === 'error' ? '#f87171' : '#4ade80',
+                    }}
+                  >
+                    {roomJoinFeedback.text}
+                  </p>
+                )}
               </div>
             </div>
           ) : (

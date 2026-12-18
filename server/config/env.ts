@@ -58,6 +58,27 @@ export const PORT = process.env.PORT || '5000';
 
 export const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || undefined;
 
+export function getAllowedOrigins(): string[] {
+  const configured = [
+    process.env.ALLOWED_ORIGINS,
+    process.env.CORS_ORIGIN,
+    process.env.FRONTEND_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+  ]
+    .filter(Boolean)
+    .flatMap((entry) => entry!.split(','))
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
+  if (configured.length > 0) {
+    return Array.from(new Set(configured));
+  }
+
+  return process.env.NODE_ENV === 'production'
+    ? []
+    : ['http://localhost:3000', 'http://127.0.0.1:3000'];
+}
+
 console.log('Supabase URL: loaded ✓');
 console.log('Anon Key: loaded ✓');
 if (SUPABASE_SERVICE_ROLE_KEY) {

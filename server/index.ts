@@ -1,22 +1,30 @@
 import express from "express";
 import cors from "cors";
-import { PORT } from "./config/env.js";
+import { PORT, getAllowedOrigins } from "./config/env.js";
 import { createServer } from "http";
 import { Server } from "socket.io";
 
-import connectDB from "./config/db.js";
+import connectDB, { getDB } from "./config/db.js";
 import messageRoutes from "./routes/messageRoutes.js";
 import resourceRoutes from "./routes/resourceRoutes.js";
 import { syncUser } from "./controllers/userController.js";
 import { MemoryService } from "./services/memory/MemoryService.js";
 import { setupSocket } from "./controllers/socketController.js";
 import { AIWorker } from "./services/ai/AIWorker.js";
+import { AuthService } from "./services/auth/auth.service.js";
+import { RoomAuthorizationService } from "./services/auth/roomAuthorization.service.js";
 import { securityMiddleware } from "./middleware/security.js";
 import { httpLogger } from "./middleware/logger.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 
-const corsOptions = {
-  origin: true,
+const allowedOrigins = getAllowedOrigins();
+const corsOptions: cors.CorsOptions = {
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error("Origin not allowed by CORS"));
+  },
   credentials: true
 };
 
@@ -48,14 +56,69 @@ app.get("/", (req, res) => {
 
 app.use("/api/messages", messageRoutes);
 app.use("/api/resources", resourceRoutes);
-app.post("/api/users/sync", syncUser);
+app.post("/api/users/sync", AuthService.requireAuth as any, syncUser);
 
-app.get("/api/memory/:roomId", async (req, res) => {
+app.post("/api/rooms/join", AuthService.requireAuth as any, async (req: any, res: any) => {
   try {
-    const info = await MemoryService.getDebugInfo(req.params.roomId);
-    res.json({ success: true, ...info });
-  } catch (err) {
-    res.status(500).json({ success: false, error: (err as Error).message });
+    const normalizedRoomId = RoomAuthorizationService.normalizeRoomId(req.body?.roomId);
+    if (!normalizedRoomId) {
+      return res.status(400).json({ success: false, message: "Valid roomId is required" });
+    }
+    const result = await RoomAuthorizationService.joinRoom(req.user?.id, normalizedRoomId, getDB());
+    return res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    if (err?.message === "Unauthorized room access") {
+      return res.status(403).json({ success: false, message: "Forbidden: Unauthorized room access" });
+    }
+    return res.status(500).json({ success: false, message: "Failed to join room" });
+  }
+});
+
+app.get("/api/rooms/:roomId/members", AuthService.requireAuth as any, async (req: any, res: any) => {
+  try {
+    const members = await RoomAuthorizationService.getRoomMembers(req.user?.id, req.params.roomId, getDB());
+    return res.status(200).json({ success: true, data: members });
+  } catch (err: any) {
+    if (err?.message === "Unauthorized room access") {
+      return res.status(403).json({ success: false, message: "Forbidden: Unauthorized room access" });
+    }
+    return res.status(500).json({ success: false, message: "Failed to fetch room members" });
+  }
+});
+
+app.post("/api/rooms/:roomId/members", AuthService.requireAuth as any, async (req: any, res: any) => {
+  try {
+    const identifier = req.body?.email ?? req.body?.userId;
+    const invited = await RoomAuthorizationService.inviteMember(req.user?.id, req.params.roomId, identifier, getDB());
+    return res.status(200).json({ success: true, data: invited });
+  } catch (err: any) {
+    if (err?.message === "Unauthorized room access" || err?.message === "Only the room owner can invite teammates") {
+      return res.status(403).json({ success: false, message: err.message });
+    }
+    if (err?.message === "Target user not found") {
+      return res.status(404).json({ success: false, message: "Teammate not found. Ask them to sign in first." });
+    }
+    if (err?.message === "Valid teammate email or user ID is required") {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+    return res.status(500).json({ success: false, message: "Failed to invite teammate" });
+  }
+});
+
+app.get("/api/memory/:roomId", AuthService.requireAuth as any, async (req: any, res: any) => {
+  try {
+    const normalizedRoomId = RoomAuthorizationService.normalizeRoomId(req.params.roomId);
+    if (!normalizedRoomId) {
+      return res.status(400).json({ success: false, message: "Valid roomId is required" });
+    }
+    await RoomAuthorizationService.requireRoomMember(req.user?.id, normalizedRoomId, getDB());
+    const info = await MemoryService.getDebugInfo(normalizedRoomId);
+    return res.json({ success: true, ...info });
+  } catch (err: any) {
+    if (err?.message === "Unauthorized room access") {
+      return res.status(403).json({ success: false, message: "Forbidden: Unauthorized room access" });
+    }
+    return res.status(500).json({ success: false, message: "Failed to fetch room memory" });
   }
 });
 

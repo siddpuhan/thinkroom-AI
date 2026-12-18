@@ -101,7 +101,7 @@ Focus on: Messages missed, tasks assigned, decisions finalized, important discus
           participants: parsed.participants || [],
           source_messages: [],
           confidence: 0.9,
-        });
+        }, roomId);
         logger.info("SUMMARY_BUILDER", `🔄 Updated existing recent summary ${savedDocument.id}`);
       } else {
         savedDocument = await DocumentService.create({
