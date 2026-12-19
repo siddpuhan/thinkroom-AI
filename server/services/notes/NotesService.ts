@@ -20,6 +20,9 @@ export class NotesService {
         [noteId, messageId]
       );
     } catch (err: any) {
+      if (client) {
+        throw err;
+      }
       console.warn(`[NOTES SERVICE] Provenance record failed (non-fatal):`, err.message);
     }
   }

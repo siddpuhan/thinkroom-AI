@@ -146,6 +146,62 @@ export class AIWorker {
     this.retryAttempts.delete(roomId);
   }
 
+  private static async advanceAnalysisCursor(
+    roomId: string,
+    candidateMessageIds: string[],
+    latestMessageId: string,
+    relevance: { score: number; reasons: string[] },
+    dbClient: any
+  ) {
+    await dbClient.query(
+      `INSERT INTO message_ai_screening (
+         message_id, room_id, classification, score, reasons, reconsider_count, screened_at, analyzed_at
+       )
+       SELECT id, room_id, 'analyzed', $3, $4::jsonb, 0, NOW(), NOW()
+       FROM messages WHERE id = ANY($1::uuid[]) AND room_id = $2
+       ON CONFLICT (message_id)
+       DO UPDATE SET classification = 'analyzed', score = EXCLUDED.score,
+                     reasons = EXCLUDED.reasons, analyzed_at = NOW(), screened_at = NOW()`,
+      [candidateMessageIds, roomId, relevance.score, JSON.stringify(relevance.reasons)]
+    );
+    await dbClient.query(
+      `INSERT INTO room_ai_cursors (
+         room_id, last_analyzed_message_id, last_analyzed_created_at,
+         last_screened_message_id, last_screened_created_at, updated_at
+       )
+       SELECT room_id, id, created_at, id, created_at, NOW()
+       FROM messages WHERE room_id = $1 AND id = $2
+       ON CONFLICT (room_id)
+       DO UPDATE SET last_analyzed_message_id = EXCLUDED.last_analyzed_message_id,
+                     last_analyzed_created_at = EXCLUDED.last_analyzed_created_at,
+                     last_screened_message_id = EXCLUDED.last_screened_message_id,
+                     last_screened_created_at = EXCLUDED.last_screened_created_at,
+                     updated_at = NOW()`,
+      [roomId, latestMessageId]
+    );
+  }
+
+  private static async recordDurableUnresolvedAndAdvance(
+    roomId: string,
+    candidateMessageIds: string[],
+    latestMessageId: string,
+    relevance: { score: number; reasons: string[] },
+    eventType: "provider_refusal" | "unresolved_burst",
+    failureReason: string,
+    diagnostics: Record<string, unknown>,
+    dbClient: any
+  ) {
+    await ExtractionEventService.recordUnresolvedBurst(
+      roomId,
+      candidateMessageIds,
+      eventType,
+      failureReason,
+      diagnostics,
+      dbClient
+    );
+    await this.advanceAnalysisCursor(roomId, candidateMessageIds, latestMessageId, relevance, dbClient);
+  }
+
   private static scheduleRetry(roomId: string, userId: string | null, io: Server, reason: string) {
     if (this.retryTimers.has(roomId)) return;
     const attempt = (this.retryAttempts.get(roomId) || 0) + 1;
@@ -161,12 +217,19 @@ export class AIWorker {
       this.retryTimers.delete(roomId);
       const controller = new AbortController();
       this.abortControllers.set(roomId, controller);
+      const isFinalRetry = attempt >= this.MAX_AUTOMATIC_RETRIES;
       try {
-        const outcome = await this.processBurst(roomId, userId, io, controller.signal);
+        const outcome = await this.processBurst(roomId, userId, io, controller.signal, { finalizeOnFailure: isFinalRetry });
         if (outcome !== "contended") this.clearRetry(roomId);
       } catch (err: any) {
         if (controller.signal.aborted || err.intentionalAbort || err.code === "REQUEST_SUPERSEDED") {
           this.logStage("AI_RETRY_CANCELLED", { roomId, reason: "superseded" });
+        } else if (err.code === "PROVIDER_ATTEMPT_BUDGET_EXHAUSTED") {
+          this.logStage("AI_RETRY_SKIPPED_BUDGET_EXHAUSTED", { roomId });
+          this.clearRetry(roomId);
+        } else if (isFinalRetry) {
+          this.logStage("AI_RETRY_EXHAUSTED", { roomId, reason: "final_retry_failed", attempts: attempt });
+          this.clearRetry(roomId);
         } else {
           this.scheduleRetry(roomId, userId, io, "provider_or_pipeline_failure");
         }
@@ -228,8 +291,15 @@ export class AIWorker {
       } catch (err: any) {
         if (err.name === "AbortError" || err.message?.includes("aborted")) {
           this.logStage("PIPELINE_ABORTED", { roomId });
+        } else if (err.code === "PROVIDER_ATTEMPT_BUDGET_EXHAUSTED") {
+          this.logStage("AI_RETRY_SKIPPED_BUDGET_EXHAUSTED", { roomId });
+          this.clearRetry(roomId);
         } else {
-          this.logStage("PIPELINE_FAILED", { roomId, error: sanitizeProviderErrorMessage(err.message) });
+          this.logStage("PIPELINE_FAILED", {
+            roomId,
+            errorName: err?.name || "Error",
+            errorCode: err?.code || err?.status || null
+          });
           this.scheduleRetry(roomId, message.user_id || null, io, "provider_or_pipeline_failure");
         }
       } finally {
@@ -251,7 +321,8 @@ export class AIWorker {
     roomId: string,
     userId: string | null,
     io: Server,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { finalizeOnFailure?: boolean }
   ) {
     this.logStage("AI_PIPELINE_STARTED", { roomId });
     console.log(`[AI_DEBUG] WORKER_STARTED\nroom=${roomId}`);
@@ -276,6 +347,11 @@ export class AIWorker {
     const dbClient = await pool.connect();
 
     let currentStage = "init";
+    let burstContext: {
+      candidateMessageIds: string[];
+      latestMessageId: string;
+      relevance: { score: number; reasons: string[] };
+    } | null = null;
 
     try {
       currentStage = "db_lock";
@@ -400,6 +476,11 @@ export class AIWorker {
       const screeningStartedAt = Date.now();
       const relevance = MessageRelevanceService.classifyBurst(candidateMessages, historicalMessages);
       const screeningDurationMs = Date.now() - screeningStartedAt;
+      burstContext = {
+        candidateMessageIds: candidateMessages.map(message => message.id),
+        latestMessageId: newMessages[newMessages.length - 1].id,
+        relevance: { score: relevance.score, reasons: relevance.reasons }
+      };
       this.logStage("AI_RELEVANCE_SCREENED", {
         roomId,
         totalMessages: candidateMessages.length,
@@ -450,6 +531,7 @@ export class AIWorker {
       }
 
       // 5. Fetch rolling summary
+      currentStage = "context_build";
       const summaryResult = await dbClient.query(
         `SELECT content FROM summaries WHERE room_id = $1 LIMIT 1`,
         [roomId]
@@ -558,10 +640,39 @@ export class AIWorker {
       }
 
       const rawJson = completion.choices[0]?.message?.content || "";
+      const refusal = completion.choices[0]?.message?.refusal;
       console.log(`[AI_DEBUG] GROQ_RESPONSE\nroom=${roomId}\nresponse_received=${Boolean(rawJson.trim())}\nresponse_length=${rawJson.length}`);
       this.logStage("AI_GROQ_REQUESTS_COMPLETED", { roomId, actualGroqRequests: groqRequestCount });
 
+      if (!rawJson.trim() && typeof refusal === "string" && refusal.trim()) {
+        currentStage = "refusal_persistence";
+        await this.recordDurableUnresolvedAndAdvance(
+          roomId,
+          burstContext.candidateMessageIds,
+          burstContext.latestMessageId,
+          burstContext.relevance,
+          "provider_refusal",
+          "provider_refusal",
+          {
+            model: selectedModel,
+            refusal_length: refusal.length,
+            relevance_classification: relevance.classification,
+            relevance_score: relevance.score
+          },
+          dbClient
+        );
+        await dbClient.query('COMMIT');
+        this.logStage("AI_EXTRACTION_REFUSAL_DURABLE", {
+          roomId,
+          model: selectedModel,
+          disposition: "needs_review"
+        });
+        this.clearRetry(roomId);
+        return "processed" as const;
+      }
+
       if (!rawJson.trim()) {
+        currentStage = "json_parse";
         throw new Error("Received empty response payload from Groq.");
       }
 
@@ -706,8 +817,11 @@ export class AIWorker {
           unresolvedReason = event.payload.detail;
         }
 
+        const disposition = event.event_type === 'abstain'
+          ? 'rejected'
+          : (accepted ? 'accepted' : 'awaiting_context');
         if (accepted) await ExtractionEventService.supersedeResolvedQuarantine(roomId, event, dbClient);
-        await ExtractionEventService.createRecord(roomId, event, accepted ? 'accepted' : 'awaiting_context', dbClient, unresolvedReason);
+        await ExtractionEventService.createRecord(roomId, event, disposition, dbClient, unresolvedReason);
         if (accepted) eventsAccepted++; else eventsQuarantined++;
       }
 
@@ -735,32 +849,14 @@ export class AIWorker {
       this.logStage('AI_EXTRACTION_EVENTS_PROCESSED', { roomId, proposed: payload.events.length + payload.invalid_events.length, accepted: eventsAccepted, quarantined: eventsQuarantined });
 
       // Advance analyzed and screened watermarks only after accepted or durably quarantined events persist.
-      await dbClient.query(
-        `INSERT INTO message_ai_screening (
-           message_id, room_id, classification, score, reasons, reconsider_count, screened_at, analyzed_at
-         )
-         SELECT id, room_id, 'analyzed', $3, $4::jsonb, 0, NOW(), NOW()
-         FROM messages WHERE id = ANY($1::uuid[]) AND room_id = $2
-         ON CONFLICT (message_id)
-         DO UPDATE SET classification = 'analyzed', score = EXCLUDED.score,
-                       reasons = EXCLUDED.reasons, analyzed_at = NOW(), screened_at = NOW()`,
-        [candidateMessages.map(message => message.id), roomId, relevance.score, JSON.stringify(relevance.reasons)]
-      );
+      currentStage = "cursor_update";
       const latestProcessedMsg = newMessages[newMessages.length - 1];
-      await dbClient.query(
-        `INSERT INTO room_ai_cursors (
-           room_id, last_analyzed_message_id, last_analyzed_created_at,
-           last_screened_message_id, last_screened_created_at, updated_at
-         )
-         SELECT room_id, id, created_at, id, created_at, NOW()
-         FROM messages WHERE room_id = $1 AND id = $2
-         ON CONFLICT (room_id)
-         DO UPDATE SET last_analyzed_message_id = EXCLUDED.last_analyzed_message_id,
-                       last_analyzed_created_at = EXCLUDED.last_analyzed_created_at,
-                       last_screened_message_id = EXCLUDED.last_screened_message_id,
-                       last_screened_created_at = EXCLUDED.last_screened_created_at,
-                       updated_at = NOW()`,
-        [roomId, latestProcessedMsg.id]
+      await this.advanceAnalysisCursor(
+        roomId,
+        burstContext.candidateMessageIds,
+        latestProcessedMsg.id,
+        burstContext.relevance,
+        dbClient
       );
 
       // Commit DB transaction (automatically releases pg_try_advisory_xact_lock)
@@ -808,6 +904,62 @@ export class AIWorker {
       });
       console.log(`[AI_DEBUG] PIPELINE_ERROR\nroom=${roomId}\nstage=${currentStage}\nerror_name=${err?.name || 'Error'}\nerror_code=${err?.code || err?.status || 'none'}`);
       await dbClient.query('ROLLBACK');
+
+      const isAborted = signal?.aborted || err?.intentionalAbort || err?.code === "REQUEST_SUPERSEDED";
+      const isBudgetExhausted = err?.code === "PROVIDER_ATTEMPT_BUDGET_EXHAUSTED";
+      const isDbFailure =
+        err?.name === "DatabaseError" ||
+        (typeof err?.code === "string" && (
+          /^[0-9A-Z]{5}$/.test(err.code) ||
+          ["ECONNREFUSED", "ETIMEDOUT", "ECONNRESET", "ENOTFOUND"].includes(err.code)
+        ));
+      const isProviderOrParseStage = currentStage === "groq_invocation" || currentStage === "json_parse";
+      const shouldFinalizeUnresolved = Boolean(
+        burstContext &&
+        !isAborted &&
+        (isBudgetExhausted || (options?.finalizeOnFailure && isProviderOrParseStage && !isDbFailure))
+      );
+
+      if (shouldFinalizeUnresolved && burstContext) {
+        const reasonCode = isBudgetExhausted
+          ? "provider_attempt_budget_exhausted"
+          : currentStage === "json_parse"
+            ? "unusable_provider_output"
+            : "provider_invocation_failed";
+        try {
+          await dbClient.query('BEGIN');
+          await this.recordDurableUnresolvedAndAdvance(
+            roomId,
+            burstContext.candidateMessageIds,
+            burstContext.latestMessageId,
+            burstContext.relevance,
+            "unresolved_burst",
+            reasonCode,
+            {
+              stage: currentStage,
+              error_code: err?.code || err?.status || null,
+              budget_exhausted: isBudgetExhausted
+            },
+            dbClient
+          );
+          await dbClient.query('COMMIT');
+          this.logStage("AI_EXTRACTION_UNRESOLVED_DURABLE", {
+            roomId,
+            stage: currentStage,
+            budgetExhausted: isBudgetExhausted,
+            disposition: "needs_review"
+          });
+          this.clearRetry(roomId);
+          return "processed" as const;
+        } catch (finalizeErr: any) {
+          await dbClient.query('ROLLBACK').catch(() => {});
+          this.logStage("AI_EXTRACTION_UNRESOLVED_SAVE_FAILED", {
+            roomId,
+            errorName: finalizeErr?.name || "Error"
+          });
+        }
+      }
+
       throw err;
     } finally {
       dbClient.release();

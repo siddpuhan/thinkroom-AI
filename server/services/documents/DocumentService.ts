@@ -20,6 +20,9 @@ export class DocumentService {
         [docId, messageId]
       );
     } catch (err: any) {
+      if (client) {
+        throw err;
+      }
       console.warn(`[DOC SERVICE] Provenance record failed (non-fatal):`, err.message);
     }
   }

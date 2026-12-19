@@ -55,6 +55,42 @@ export class ExtractionEventService {
     return result.rows[0];
   }
 
+  static async recordUnresolvedBurst(
+    roomId: string,
+    evidenceMessageIds: string[],
+    eventType: "provider_refusal" | "unresolved_burst",
+    failureReason: string,
+    diagnostics: Record<string, unknown>,
+    client: any
+  ) {
+    const diagnostic = {
+      kind: eventType,
+      evidence_message_ids: [...evidenceMessageIds].sort(),
+      failure_reason: failureReason
+    };
+    const result = await client.query(
+      `INSERT INTO ai_extraction_events
+         (room_id, schema_version, event_type, event_fingerprint, evidence_message_ids,
+          confidence, payload, disposition, failure_reason)
+       VALUES ($1, '2.0', $2, $3, $4::uuid[], NULL, $5::jsonb, 'needs_review', $6)
+       ON CONFLICT (room_id, event_fingerprint)
+       DO UPDATE SET payload = EXCLUDED.payload,
+                     disposition = EXCLUDED.disposition,
+                     failure_reason = EXCLUDED.failure_reason,
+                     updated_at = NOW()
+       RETURNING *`,
+      [
+        roomId,
+        eventType,
+        eventFingerprint(roomId, diagnostic),
+        evidenceMessageIds,
+        JSON.stringify(diagnostics),
+        failureReason.slice(0, 500)
+      ]
+    );
+    return result.rows[0];
+  }
+
   static validateEvidence(event: ExtractionEvent, authorizedMessageIds: Set<string>): string | null {
     for (const messageId of event.evidence_message_ids) {
       if (!authorizedMessageIds.has(messageId)) return `Evidence message ${messageId} is outside the authorized room context`;

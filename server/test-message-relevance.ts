@@ -5,6 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AIWorker } from "./services/ai/AIWorker.js";
 import { MessageRelevanceService, RelevanceMessage } from "./services/ai/MessageRelevanceService.js";
+import { DocumentService } from "./services/documents/DocumentService.js";
+import { NotesService } from "./services/notes/NotesService.js";
+import { sanitizeProviderErrorMessage } from "./utils/groqClient.js";
 
 const asMessages = (texts: string[]): RelevanceMessage[] => texts.map((text, index) => ({
   id: `00000000-0000-0000-0000-${String(index + 1).padStart(12, "0")}`,
@@ -710,7 +713,7 @@ test("intentional cancellation is not sent to provider or retried", async () => 
   assert.equal(fake.statements.some(statement => statement.startsWith("INSERT INTO ai_provider_attempt_budgets")), false);
 });
 
-test("exhausted durable provider budget prevents physical requests and cursor advancement", async () => {
+test("exhausted durable provider budget prevents physical requests and records durable review before cursor advancement", async () => {
   const message = { ...asMessages(["Please deploy the backend."])[0], sender_name: "Tester", created_at: new Date("2026-01-01T00:00:00Z") };
   const fake = createFakePool({ messages: [message], providerBudgetExhausted: true });
   let physicalAttempts = 0;
@@ -718,9 +721,12 @@ test("exhausted durable provider budget prevents physical requests and cursor ad
     pool: fake.pool,
     groqClient: { chat: { completions: { create: async () => { physicalAttempts++; } } } }
   });
-  await assert.rejects(() => AIWorker.processBurst("budget-room", null, io), /budget exhausted/i);
+  const outcome = await AIWorker.processBurst("budget-room", null, io);
+  assert.equal(outcome, "processed");
   assert.equal(physicalAttempts, 0);
-  assert.equal(fake.statements.some(statement => statement.includes("last_analyzed_message_id = EXCLUDED")), false);
+  const eventIdx = fake.statements.findIndex(statement => statement.startsWith("INSERT INTO ai_extraction_events"));
+  const cursorIdx = fake.statements.findIndex(statement => statement.includes("last_analyzed_message_id = EXCLUDED"));
+  assert.ok(eventIdx >= 0 && cursorIdx > eventIdx);
 });
 
 test("provider model fallback exhaustion is bounded and leaves cursors unchanged", async () => {
@@ -811,5 +817,385 @@ test("migration and runtime initialization define compatible screening schema", 
   for (const token of ["ai_excluded_from_extraction", "last_screened_message_id", "last_screened_created_at", "message_ai_screening", "reconsider_count"]) {
     assert.match(migration, new RegExp(token));
     assert.match(runtimeSchema, new RegExp(token));
+  }
+});
+
+test("HTTP logger redacts auth/cookie headers and sanitizeProviderErrorMessage redacts secrets", () => {
+  const serverDir = path.dirname(fileURLToPath(import.meta.url));
+  const loggerSource = fs.readFileSync(path.resolve(serverDir, "middleware/logger.ts"), "utf8");
+  assert.match(loggerSource, /req\.headers\.authorization/);
+  assert.match(loggerSource, /req\.headers\.cookie/);
+  assert.match(loggerSource, /res\.headers\["set-cookie"\]/);
+
+  const socketSource = fs.readFileSync(path.resolve(serverDir, "controllers/socketController.ts"), "utf8");
+  assert.equal(socketSource.includes("decoded.email || decoded.id"), false);
+
+  const sanitized = sanitizeProviderErrorMessage(
+    "Failed with Bearer secret-jwt-12345 and gsk-abcdefgh123456 and cookie=session_abc"
+  );
+  assert.equal(sanitized.includes("secret-jwt-12345"), false);
+  assert.equal(sanitized.includes("gsk-abcdefgh123456"), false);
+  assert.equal(sanitized.includes("session_abc"), false);
+});
+
+test("DocumentService and NotesService propagate provenance errors when inside a transaction", async () => {
+  const failingTxClient = {
+    async query(sql: string) {
+      if (sql.includes("INSERT INTO workspace_item_sources")) {
+        throw new Error("simulated provenance FK failure");
+      }
+      return { rows: [] };
+    }
+  };
+
+  await assert.rejects(
+    DocumentService.recordSource(
+      "00000000-0000-4000-8000-000000000101",
+      "00000000-0000-4000-8000-000000000102",
+      failingTxClient
+    ),
+    /simulated provenance FK failure/
+  );
+
+  await assert.rejects(
+    NotesService.recordSource(
+      "00000000-0000-4000-8000-000000000103",
+      "00000000-0000-4000-8000-000000000102",
+      failingTxClient
+    ),
+    /simulated provenance FK failure/
+  );
+});
+
+test("explicit abstain persists with terminal rejected disposition before cursor advances", async () => {
+  const message = { id: "00000000-0000-4000-8000-000000000001", text: "Please deploy the backend if needed.", sender_name: "Tester", created_at: new Date("2026-01-01T00:00:00Z") };
+  const fake = createFakePool({ messages: [message] });
+  const eventCalls: any[] = [];
+  const origConnect = fake.pool.connect;
+  const wrappedClients = new WeakSet();
+  fake.pool.connect = async () => {
+    const client = await origConnect();
+    if (!wrappedClients.has(client)) {
+      wrappedClients.add(client);
+      const innerQuery = client.query.bind(client);
+      client.query = async (sql: string, values?: unknown[]) => {
+        if (typeof sql === "string" && sql.includes("INSERT INTO ai_extraction_events")) {
+          eventCalls.push(values);
+        }
+        return innerQuery(sql, values);
+      };
+    }
+    return client;
+  };
+
+  AIWorker.setTestDependencies({
+    pool: fake.pool,
+    groqClient: { chat: { completions: { create: async () => ({
+      choices: [{ message: { content: JSON.stringify({
+        schema_version: "2.0",
+        events: [{
+          schema_version: "2.0",
+          event_type: "abstain",
+          confidence: 0.9,
+          evidence_message_ids: [message.id],
+          payload: { reason: "not_actionable", detail: "Speculative comment only." }
+        }]
+      }) } }]
+    }) } } }
+  });
+
+  await AIWorker.processBurst("abstain-terminal-room", null, io);
+  assert.equal(eventCalls.length, 1);
+  assert.equal(eventCalls[0][2], "abstain");
+  assert.equal(eventCalls[0][8], "rejected");
+  assert.ok(fake.statements.some(sql => sql.startsWith("INSERT INTO room_ai_cursors")));
+});
+
+test("provider refusal persists durable needs_review record, fabricates 0 tasks, and advances cursor", async () => {
+  const message = { ...asMessages(["Please deploy the backend."])[0], sender_name: "Tester", created_at: new Date("2026-01-01T00:00:00Z") };
+  const fake = createFakePool({ messages: [message] });
+  let attempts = 0;
+  const eventCalls: any[] = [];
+  const origConnect = fake.pool.connect;
+  const wrappedClients = new WeakSet();
+  fake.pool.connect = async () => {
+    const client = await origConnect();
+    if (!wrappedClients.has(client)) {
+      wrappedClients.add(client);
+      const innerQuery = client.query.bind(client);
+      client.query = async (sql: string, values?: unknown[]) => {
+        if (typeof sql === "string" && sql.includes("INSERT INTO ai_extraction_events")) {
+          eventCalls.push(values);
+        }
+        return innerQuery(sql, values);
+      };
+    }
+    return client;
+  };
+
+  AIWorker.setTestDependencies({
+    pool: fake.pool,
+    groqClient: { chat: { completions: { create: async () => {
+      attempts++;
+      return { choices: [{ message: { content: "", refusal: "Cannot process request" } }] };
+    } } } }
+  });
+
+  const outcome = await AIWorker.processBurst("refusal-room", null, io);
+  assert.equal(outcome, "processed");
+  assert.equal(attempts, 1);
+  assert.equal(eventCalls.length, 1);
+  assert.equal(eventCalls[0][1], "provider_refusal");
+  assert.equal(fake.statements.some(sql => sql.includes("INSERT INTO tasks")), false);
+  const eventIdx = fake.statements.findIndex(sql => sql.startsWith("INSERT INTO ai_extraction_events"));
+  const cursorIdx = fake.statements.findIndex(sql => sql.startsWith("INSERT INTO room_ai_cursors"));
+  assert.ok(eventIdx >= 0 && cursorIdx > eventIdx);
+});
+
+test("malformed output before retry exhaustion rolls back without advancing cursor, then final retry records durable needs_review", async () => {
+  const message = { ...asMessages(["Please deploy the backend."])[0], sender_name: "Tester", created_at: new Date("2026-01-01T00:00:00Z") };
+  const fake = createFakePool({ messages: [message] });
+  const eventCalls: any[] = [];
+  const origConnect = fake.pool.connect;
+  const wrappedClients = new WeakSet();
+  fake.pool.connect = async () => {
+    const client = await origConnect();
+    if (!wrappedClients.has(client)) {
+      wrappedClients.add(client);
+      const innerQuery = client.query.bind(client);
+      client.query = async (sql: string, values?: unknown[]) => {
+        if (typeof sql === "string" && sql.includes("INSERT INTO ai_extraction_events")) {
+          eventCalls.push(values);
+        }
+        return innerQuery(sql, values);
+      };
+    }
+    return client;
+  };
+
+  AIWorker.setTestDependencies({
+    pool: fake.pool,
+    groqClient: { chat: { completions: { create: async () => ({
+      choices: [{ message: { content: "{not valid json" } }]
+    }) } } }
+  });
+
+  // Initial attempt fails and rolls back without advancing cursor
+  await assert.rejects(AIWorker.processBurst("malformed-room", null, io), /Failed to parse Groq response/);
+  assert.equal(fake.statements.some(sql => sql.startsWith("INSERT INTO room_ai_cursors")), false);
+  assert.ok(fake.statements.includes("ROLLBACK"));
+
+  // Final retry failure records durable unresolved_burst and advances cursor so restart recovery does not loop
+  const finalOutcome = await AIWorker.processBurst("malformed-room", null, io, undefined, { finalizeOnFailure: true });
+  assert.equal(finalOutcome, "processed");
+  assert.equal(eventCalls.length, 1);
+  assert.equal(eventCalls[0][1], "unresolved_burst");
+  assert.equal(fake.statements.some(sql => sql.includes("INSERT INTO tasks")), false);
+  const eventIdx = fake.statements.findIndex(sql => sql.startsWith("INSERT INTO ai_extraction_events"));
+  const cursorIdx = fake.statements.findIndex(sql => sql.startsWith("INSERT INTO room_ai_cursors"));
+  assert.ok(eventIdx >= 0 && cursorIdx > eventIdx);
+});
+
+test("budget exhaustion records durable unresolved_burst without scheduling another retry", async () => {
+  const message = { ...asMessages(["Please deploy the backend."])[0], sender_name: "Tester", created_at: new Date("2026-01-01T00:00:00Z") };
+  const fake = createFakePool({ messages: [message], providerBudgetExhausted: true });
+  let providerCalls = 0;
+  const eventCalls: any[] = [];
+  const origConnect = fake.pool.connect;
+  const wrappedClients = new WeakSet();
+  fake.pool.connect = async () => {
+    const client = await origConnect();
+    if (!wrappedClients.has(client)) {
+      wrappedClients.add(client);
+      const innerQuery = client.query.bind(client);
+      client.query = async (sql: string, values?: unknown[]) => {
+        if (typeof sql === "string" && sql.includes("INSERT INTO ai_extraction_events")) {
+          eventCalls.push(values);
+        }
+        return innerQuery(sql, values);
+      };
+    }
+    return client;
+  };
+
+  AIWorker.setTestDependencies({
+    pool: fake.pool,
+    groqClient: { chat: { completions: { create: async () => {
+      providerCalls++;
+      return { choices: [{ message: { content: "{}" } }] };
+    } } } }
+  });
+
+  const outcome = await AIWorker.processBurst("budget-exhausted-room", null, io);
+  assert.equal(outcome, "processed");
+  assert.equal(providerCalls, 0);
+  assert.equal(eventCalls.length, 1);
+  assert.equal(eventCalls[0][1], "unresolved_burst");
+  assert.equal(eventCalls[0][5], "provider_attempt_budget_exhausted");
+  assert.equal((AIWorker as any).retryTimers.size, 0);
+});
+
+test("valid extraction followed by provenance failure on final retry rolls back without cursor or unresolved record, then recovers once", async () => {
+  const message = {
+    id: "00000000-0000-4000-8000-000000000701",
+    text: "Please deploy the backend by Friday.",
+    sender_name: "Tester",
+    created_at: new Date("2026-01-01T00:00:00Z")
+  };
+  let failProvenance = true;
+  let committedTasks = 0;
+  let committedCursors = 0;
+  let pendingTasks = 0;
+  const statements: string[] = [];
+  const client = {
+    async query(sql: string) {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      statements.push(normalized);
+      if (normalized === "BEGIN") {
+        pendingTasks = 0;
+        return { rows: [] };
+      }
+      if (normalized === "COMMIT") {
+        committedTasks += pendingTasks;
+        return { rows: [] };
+      }
+      if (normalized === "ROLLBACK") {
+        pendingTasks = 0;
+        return { rows: [] };
+      }
+      if (normalized.startsWith("SELECT pg_try_advisory_xact_lock")) return { rows: [{ acquired: true }] };
+      if (normalized.startsWith("SELECT last_analyzed_message_id")) {
+        return committedCursors > 0
+          ? {
+              rows: [{
+                last_analyzed_message_id: message.id,
+                last_analyzed_created_at_str: message.created_at.toISOString(),
+                last_screened_message_id: message.id,
+                last_screened_created_at_str: message.created_at.toISOString()
+              }]
+            }
+          : { rows: [] };
+      }
+      if (normalized.startsWith("SELECT id, text, sender_name, created_at FROM messages WHERE room_id = $1 AND COALESCE") && !normalized.includes("created_at >")) {
+        return { rows: committedCursors > 0 ? [] : [message] };
+      }
+      if (normalized.startsWith("SELECT timezone FROM room_ai_settings")) return { rows: [{ timezone: "UTC" }] };
+      if (normalized.startsWith("INSERT INTO ai_provider_attempt_budgets")) return { rows: [{ attempts: 1 }] };
+      if (normalized.startsWith("INSERT INTO tasks")) {
+        pendingTasks++;
+        return { rows: [{ id: "00000000-0000-4000-8000-000000000801", room_id: "provenance-fail-room", title: "Deploy the backend", status: "pending", assigned_to_name: null }] };
+      }
+      if (normalized.startsWith("INSERT INTO workspace_item_sources") && failProvenance) {
+        const dbErr: any = new Error("simulated provenance constraint failure");
+        dbErr.code = "23503";
+        throw dbErr;
+      }
+      if (normalized.startsWith("INSERT INTO room_ai_cursors")) {
+        committedCursors++;
+        return { rows: [] };
+      }
+      return { rows: [] };
+    },
+    release() {}
+  };
+  const pool = {
+    query: client.query.bind(client),
+    connect: async () => client
+  };
+
+  AIWorker.setTestDependencies({
+    pool,
+    groqClient: {
+      chat: {
+        completions: {
+          create: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  schema_version: "2.0",
+                  events: [{
+                    schema_version: "2.0",
+                    event_type: "create_task",
+                    confidence: 0.95,
+                    evidence_message_ids: [message.id],
+                    payload: { title: "Deploy the backend", initial_status: "pending" }
+                  }]
+                })
+              }
+            }]
+          })
+        }
+      }
+    }
+  });
+
+  // Final retry fails during provenance persistence: must roll back, NOT record unresolved_burst, and NOT advance cursor
+  await assert.rejects(
+    AIWorker.processBurst("provenance-fail-room", null, io, undefined, { finalizeOnFailure: true }),
+    /simulated provenance constraint failure/
+  );
+  assert.equal(committedTasks, 0);
+  assert.equal(committedCursors, 0);
+  assert.equal(statements.some(sql => sql.startsWith("INSERT INTO ai_extraction_events")), false);
+  assert.equal(statements.some(sql => sql.startsWith("INSERT INTO room_ai_cursors")), false);
+
+  // Subsequent recovery succeeds and persists the task exactly once; repeated recovery creates 0 duplicates
+  failProvenance = false;
+  assert.equal(await AIWorker.processBurst("provenance-fail-room", null, io), "processed");
+  assert.equal(committedTasks, 1);
+  assert.equal(committedCursors, 1);
+  assert.equal(await AIWorker.processBurst("provenance-fail-room", null, io), "no_work");
+  assert.equal(committedTasks, 1);
+});
+
+test("database failure while saving provider refusal or unusable-output disposition rolls back without advancing cursor", async () => {
+  const message = {
+    id: "00000000-0000-4000-8000-000000000702",
+    text: "Please deploy the backend.",
+    sender_name: "Tester",
+    created_at: new Date("2026-01-01T00:00:00Z")
+  };
+
+  for (const mode of ["refusal", "malformed"] as const) {
+    const fake = createFakePool({ messages: [message] });
+    const origConnect = fake.pool.connect;
+    const wrapped = new WeakSet();
+    fake.pool.connect = async () => {
+      const client = await origConnect();
+      if (!wrapped.has(client)) {
+        wrapped.add(client);
+        const innerQuery = client.query.bind(client);
+        client.query = async (sql: string, values?: unknown[]) => {
+          if (typeof sql === "string" && sql.includes("INSERT INTO ai_extraction_events")) {
+            const dbErr: any = new Error("simulated DB outage during quarantine insert");
+            dbErr.code = "57P01";
+            throw dbErr;
+          }
+          return innerQuery(sql, values);
+        };
+      }
+      return client;
+    };
+
+    AIWorker.setTestDependencies({
+      pool: fake.pool,
+      groqClient: {
+        chat: {
+          completions: {
+            create: async () =>
+              mode === "refusal"
+                ? { choices: [{ message: { content: "", refusal: "Refused" } }] }
+                : { choices: [{ message: { content: "{malformed" } }] }
+          }
+        }
+      }
+    });
+
+    await assert.rejects(
+      AIWorker.processBurst(`db-fail-${mode}-room`, null, io, undefined, { finalizeOnFailure: mode === "malformed" }),
+      mode === "refusal" ? /simulated DB outage/ : /Failed to parse Groq response/
+    );
+    assert.ok(fake.statements.includes("ROLLBACK"));
+    assert.equal(fake.statements.some(sql => sql.startsWith("INSERT INTO room_ai_cursors")), false);
   }
 });

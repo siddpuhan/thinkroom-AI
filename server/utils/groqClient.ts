@@ -13,7 +13,7 @@ export function sanitizeProviderErrorMessage(value: unknown): string {
   return message
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
     .replace(/\b(gsk|sk)-[A-Za-z0-9_-]{8,}/gi, "[REDACTED_API_KEY]")
-    .replace(/\b(authorization|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]")
+    .replace(/\b(authorization|api[-_ ]?key|x-api-key|access[-_ ]?token|refresh[-_ ]?token|cookie|set-cookie)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]")
     .slice(0, 500);
 }
 

@@ -38,7 +38,7 @@ export const setupSocket = (io: Server, deps?: SocketSetupDeps) => {
       }
       const decoded = await verifyToken(token.trim());
       (socket as any).user = decoded;
-      console.log(`[SOCKET AUTH] ✅ Authenticated user: ${decoded.email || decoded.id}`);
+      console.log(`[SOCKET AUTH] ✅ Authenticated user: ${decoded.id}`);
       next();
     } catch (err: any) {
       console.error('[SOCKET AUTH] ❌ Token verification failed:', err?.message || err);
