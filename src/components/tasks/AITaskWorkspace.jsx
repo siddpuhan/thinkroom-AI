@@ -9,6 +9,7 @@
 import React, { useEffect, useCallback, useMemo, useRef, useState, memo } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useTaskStore } from '../../store/taskStore';
+import { handleGetDecisionsResponse, submitDecisionStateUpdate } from '../../store/decisionActions';
 import { NotesSection } from './NotesSection';
 import './AITaskWorkspace.css';
 
@@ -485,7 +486,6 @@ const TrashItemRow = memo(({ id, type, onRestore, onDeletePerm }) => {
       (state) => {
         if (type === 'task') return state.tasks[id]?.title;
         if (type === 'document') return state.documents[id]?.title;
-        if (type === 'decision') return state.decisions[id]?.title;
         if (type === 'summary') return state.summaries[id]?.title;
         return '';
       },
@@ -533,13 +533,6 @@ const AITrashSection = memo(({ socket, roomId, setConfirmDelete }) => {
     )
   );
 
-  const trashDecisionIdsStr = useTaskStore(
-    useCallback(
-      (state) => Object.values(state.decisions || {}).filter(d => d.is_deleted).map(d => d.decision_id).join(','),
-      []
-    )
-  );
-
   const trashSummaryIdsStr = useTaskStore(
     useCallback(
       (state) => Object.values(state.summaries || {}).filter(s => !!s.deleted_at).map(s => s.id).join(','),
@@ -549,7 +542,6 @@ const AITrashSection = memo(({ socket, roomId, setConfirmDelete }) => {
 
   const trashTaskIds = useMemo(() => (trashTaskIdsStr ? trashTaskIdsStr.split(',') : []), [trashTaskIdsStr]);
   const trashDocIds = useMemo(() => (trashDocIdsStr ? trashDocIdsStr.split(',') : []), [trashDocIdsStr]);
-  const trashDecisionIds = useMemo(() => (trashDecisionIdsStr ? trashDecisionIdsStr.split(',') : []), [trashDecisionIdsStr]);
   const trashSummaryIds = useMemo(() => (trashSummaryIdsStr ? trashSummaryIdsStr.split(',') : []), [trashSummaryIdsStr]);
 
   const handleRestore = useCallback((id, type) => {
@@ -559,14 +551,12 @@ const AITrashSection = memo(({ socket, roomId, setConfirmDelete }) => {
       socket.emit('restore_task', { taskId: id, roomId, actorId: 'user' });
     } else if (type === 'document') {
       socket.emit('restore_document', { docId: id, roomId });
-    } else if (type === 'decision') {
-      socket.emit('restore_decision', { decisionId: id, roomId });
     } else if (type === 'summary') {
       socket.emit('restore_summary', { summaryId: id, roomId });
     }
   }, [socket, roomId]);
 
-  const hasItems = trashTaskIds.length > 0 || trashDocIds.length > 0 || trashDecisionIds.length > 0 || trashSummaryIds.length > 0;
+  const hasItems = trashTaskIds.length > 0 || trashDocIds.length > 0 || trashSummaryIds.length > 0;
 
   if (!hasItems) {
     return (
@@ -604,17 +594,6 @@ const AITrashSection = memo(({ socket, roomId, setConfirmDelete }) => {
         </div>
       )}
 
-      {trashDecisionIds.length > 0 && (
-        <div style={{ marginBottom: '16px' }}>
-          <div className="ai-trash-header">🗑️ Decisions ({trashDecisionIds.length})</div>
-          <AnimatePresence>
-            {trashDecisionIds.map(id => (
-              <TrashItemRow key={id} id={id} type="decision" onRestore={handleRestore} onDeletePerm={setConfirmDelete} />
-            ))}
-          </AnimatePresence>
-        </div>
-      )}
-
       {trashSummaryIds.length > 0 && (
         <div style={{ marginBottom: '16px' }}>
           <div className="ai-trash-header">🗑️ Summaries ({trashSummaryIds.length})</div>
@@ -640,7 +619,6 @@ const ArchiveItemRow = memo(({ id, type, onUnarchive }) => {
       (state) => {
         if (type === 'task') return state.tasks[id]?.title;
         if (type === 'document') return state.documents[id]?.title;
-        if (type === 'decision') return state.decisions[id]?.title;
         if (type === 'summary') return state.summaries[id]?.title;
         return '';
       },
@@ -685,13 +663,6 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
     )
   );
 
-  const archivedDecisionIdsStr = useTaskStore(
-    useCallback(
-      (state) => Object.values(state.decisions || {}).filter(d => d.is_archived && !d.is_deleted).map(d => d.decision_id).join(','),
-      []
-    )
-  );
-
   const archivedSummaryIdsStr = useTaskStore(
     useCallback(
       (state) => Object.values(state.summaries || {}).filter(s => s.is_archived && !s.deleted_at).map(s => s.id).join(','),
@@ -701,7 +672,6 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
 
   const archivedTaskIds = useMemo(() => (archivedTaskIdsStr ? archivedTaskIdsStr.split(',') : []), [archivedTaskIdsStr]);
   const archivedDocIds = useMemo(() => (archivedDocIdsStr ? archivedDocIdsStr.split(',') : []), [archivedDocIdsStr]);
-  const archivedDecisionIds = useMemo(() => (archivedDecisionIdsStr ? archivedDecisionIdsStr.split(',') : []), [archivedDecisionIdsStr]);
   const archivedSummaryIds = useMemo(() => (archivedSummaryIdsStr ? archivedSummaryIdsStr.split(',') : []), [archivedSummaryIdsStr]);
 
   const handleUnarchive = useCallback((id, type) => {
@@ -711,14 +681,12 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
       socket.emit('toggle_archive_task', { taskId: id, isArchived: false, roomId, actorId: 'user' });
     } else if (type === 'document') {
       socket.emit('toggle_archive_document', { docId: id, isArchived: false, roomId });
-    } else if (type === 'decision') {
-      socket.emit('toggle_archive_decision', { decisionId: id, isArchived: false, roomId });
     } else if (type === 'summary') {
       socket.emit('toggle_archive_summary', { summaryId: id, isArchived: false, roomId });
     }
   }, [socket, roomId]);
 
-  const hasItems = archivedTaskIds.length > 0 || archivedDocIds.length > 0 || archivedDecisionIds.length > 0 || archivedSummaryIds.length > 0;
+  const hasItems = archivedTaskIds.length > 0 || archivedDocIds.length > 0 || archivedSummaryIds.length > 0;
 
   if (!hasItems) {
     return (
@@ -751,17 +719,6 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
           <AnimatePresence>
             {archivedDocIds.map(id => (
               <ArchiveItemRow key={id} id={id} type="document" onUnarchive={handleUnarchive} />
-            ))}
-          </AnimatePresence>
-        </div>
-      )}
-
-      {archivedDecisionIds.length > 0 && (
-        <div style={{ marginBottom: '16px' }}>
-          <div className="ai-trash-header" style={{ color: '#94a3b8' }}>📦 Archived Decisions ({archivedDecisionIds.length})</div>
-          <AnimatePresence>
-            {archivedDecisionIds.map(id => (
-              <ArchiveItemRow key={id} id={id} type="decision" onUnarchive={handleUnarchive} />
             ))}
           </AnimatePresence>
         </div>
@@ -986,6 +943,175 @@ const AISummarySection = memo(({ socket, roomId }) => {
 AISummarySection.displayName = 'AISummarySection';
 
 // ─────────────────────────────────────────────────────────────────────────
+// AIDecisionCard & AIDecisionSection — Review and confirm/reject decisions
+// ─────────────────────────────────────────────────────────────────────────
+
+const DECISION_STATE_META = {
+  proposed: { label: 'Proposed', color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.14)' },
+  confirmed: { label: 'Confirmed', color: '#4ade80', bg: 'rgba(74, 222, 128, 0.14)' },
+  rejected: { label: 'Rejected', color: '#f87171', bg: 'rgba(248, 113, 113, 0.14)' },
+  superseded: { label: 'Superseded', color: '#94a3b8', bg: 'rgba(148, 163, 184, 0.14)' },
+};
+
+const formatDecisionDate = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+};
+
+const AIDecisionCard = memo(({ decision, isPending, onUpdateState }) => {
+  const meta = DECISION_STATE_META[decision.state] || DECISION_STATE_META.proposed;
+  const decidedLabel = formatDecisionDate(decision.decided_at);
+  const createdLabel = formatDecisionDate(decision.created_at || decision.updated_at);
+  const decisionId = decision.id || decision.decision_id;
+
+  return (
+    <motion.div
+      layout
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -8 }}
+      className="ai-task-card"
+    >
+      <div className="ai-task-card-top">
+        <p className="ai-task-card-title">{decision.title}</p>
+        <span
+          className="ai-task-priority"
+          style={{ color: meta.color, background: meta.bg, border: `1px solid ${meta.color}40` }}
+        >
+          {meta.label}
+        </span>
+      </div>
+
+      {decision.description && (
+        <p className="ai-task-card-description">{decision.description}</p>
+      )}
+
+      <div className="ai-task-card-meta">
+        {createdLabel && <span className="ai-task-deadline">Created {createdLabel}</span>}
+        {decidedLabel && <span className="ai-task-deadline">Decided {decidedLabel}</span>}
+        {decision.supersedes_decision_id && (
+          <span className="ai-task-deadline">Supersedes prior decision</span>
+        )}
+      </div>
+
+      {decision.state === 'proposed' && (
+        <div className="ai-task-actions">
+          <button
+            type="button"
+            className="ai-task-action-btn complete"
+            disabled={isPending}
+            onClick={() => onUpdateState(decisionId, 'confirmed')}
+          >
+            {isPending ? 'Saving...' : '✓ Confirm'}
+          </button>
+          <button
+            type="button"
+            className="ai-task-action-btn"
+            style={{ color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.35)' }}
+            disabled={isPending}
+            onClick={() => onUpdateState(decisionId, 'rejected')}
+          >
+            ✕ Reject
+          </button>
+        </div>
+      )}
+    </motion.div>
+  );
+});
+AIDecisionCard.displayName = 'AIDecisionCard';
+
+const AIDecisionSection = memo(({ socket, roomId }) => {
+  const decisionsMap = useTaskStore(state => state.decisions);
+  const decisionsLoading = useTaskStore(state => state.decisionsLoading);
+  const decisionsError = useTaskStore(state => state.decisionsError);
+  const upsertDecision = useTaskStore(state => state.upsertDecision);
+  const setDecisionsError = useTaskStore(state => state.setDecisionsError);
+  const [pendingId, setPendingId] = useState(null);
+
+  const decisions = useMemo(() => {
+    const order = { proposed: 0, confirmed: 1, rejected: 2, superseded: 3 };
+    return Object.values(decisionsMap || {}).sort((a, b) => {
+      const stateDiff = (order[a.state] ?? 9) - (order[b.state] ?? 9);
+      if (stateDiff !== 0) return stateDiff;
+      return new Date(b.updated_at || b.created_at || 0).getTime() - new Date(a.updated_at || a.created_at || 0).getTime();
+    });
+  }, [decisionsMap]);
+
+  const handleUpdateState = useCallback((decisionId, nextState) => {
+    submitDecisionStateUpdate({
+      socket,
+      roomId,
+      decisionId,
+      nextState,
+      currentDecision: decisionsMap?.[decisionId],
+      pendingId,
+      setPendingId,
+      setDecisionsError,
+      upsertDecision,
+    });
+  }, [socket, roomId, pendingId, decisionsMap, upsertDecision, setDecisionsError]);
+
+  if (decisionsLoading) {
+    return (
+      <div className="ai-section-loading-inline">
+        <span className="ai-inline-spinner" />
+        <span>Loading decisions...</span>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {decisionsError && (
+        <div
+          role="alert"
+          style={{
+            marginBottom: '12px',
+            padding: '8px 10px',
+            borderRadius: '8px',
+            background: 'rgba(248, 113, 113, 0.14)',
+            border: '1px solid rgba(248, 113, 113, 0.35)',
+            color: '#fca5a5',
+            fontSize: '0.78rem',
+          }}
+        >
+          {decisionsError}
+        </div>
+      )}
+
+      {decisions.length === 0 && !decisionsError ? (
+        <div className="ai-panel-empty">
+          <div className="ai-panel-empty-icon">⚖️</div>
+          <p>No decisions recorded in this room yet.</p>
+        </div>
+      ) : (
+        <AnimatePresence>
+          {decisions.map((decision) => {
+            const id = decision.id || decision.decision_id;
+            return (
+              <AIDecisionCard
+                key={id}
+                decision={decision}
+                isPending={pendingId === id}
+                onUpdateState={handleUpdateState}
+              />
+            );
+          })}
+        </AnimatePresence>
+      )}
+    </div>
+  );
+});
+AIDecisionSection.displayName = 'AIDecisionSection';
+
+// ─────────────────────────────────────────────────────────────────────────
 // AITaskPanel — The slide-in workspace panel with Tabs
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -996,6 +1122,7 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
   const tasks = useTaskStore(state => state.tasks);
   const notes = useTaskStore(state => state.notes);
   const documents = useTaskStore(state => state.documents);
+  const decisions = useTaskStore(state => state.decisions);
   const isGeneratingTask = useTaskStore(state => state.isGeneratingTask);
   const inactivityTimer = useRef(null);
 
@@ -1007,6 +1134,10 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
   const completedCount = Object.values(tasks).filter(t => t.status === 'completed' && !t.is_deleted && !t.is_archived).length;
   const totalDocs = Object.values(documents).filter(d => !d.deleted_at && !d.archived).length;
   const totalNotes = Object.values(notes).filter(n => !n.deleted_at && !n.archived_at).length;
+  const decisionValues = Object.values(decisions || {});
+  const totalDecisions = decisionValues.length;
+  const proposedDecisionsCount = decisionValues.filter(d => d.state === 'proposed').length;
+  const confirmedDecisionsCount = decisionValues.filter(d => d.state === 'confirmed').length;
 
   const resetInactivityTimer = useCallback(() => {
     clearTimeout(inactivityTimer.current);
@@ -1056,6 +1187,9 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
         <button className={`ai-tab-btn ${activeTab === 'tasks' ? 'active' : ''}`} onClick={() => setActiveTab('tasks')}>
           📋 Tasks
         </button>
+        <button className={`ai-tab-btn ${activeTab === 'decisions' ? 'active' : ''}`} onClick={() => setActiveTab('decisions')}>
+          ⚖️ Decisions
+        </button>
         <button className={`ai-tab-btn ${activeTab === 'notes' ? 'active' : ''}`} onClick={() => setActiveTab('notes')}>
           📝 Notes
         </button>
@@ -1078,6 +1212,21 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
           <div className="ai-stat-item">
             <span className="ai-stat-value" style={{ color: '#4ade80' }}>{completedCount}</span>
             <span className="ai-stat-label">Done</span>
+          </div>
+        </div>
+      ) : activeTab === 'decisions' ? (
+        <div className="ai-panel-stats">
+          <div className="ai-stat-item">
+            <span className="ai-stat-value">{totalDecisions}</span>
+            <span className="ai-stat-label">Total</span>
+          </div>
+          <div className="ai-stat-item">
+            <span className="ai-stat-value" style={{ color: '#fbbf24' }}>{proposedDecisionsCount}</span>
+            <span className="ai-stat-label">Proposed</span>
+          </div>
+          <div className="ai-stat-item">
+            <span className="ai-stat-value" style={{ color: '#4ade80' }}>{confirmedDecisionsCount}</span>
+            <span className="ai-stat-label">Confirmed</span>
           </div>
         </div>
       ) : activeTab === 'notes' ? (
@@ -1134,6 +1283,8 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
               </>
             )}
           </>
+        ) : activeTab === 'decisions' ? (
+          <AIDecisionSection socket={socket} roomId={roomId} />
         ) : activeTab === 'notes' ? (
           <NotesSection socket={socket} roomId={roomId} />
         ) : (
@@ -1265,6 +1416,8 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
   const removeNote = useTaskStore(state => state.removeNote);
   const upsertSummary = useTaskStore(state => state.upsertSummary);
   const setDecisions = useTaskStore(state => state.setDecisions);
+  const setDecisionsLoading = useTaskStore(state => state.setDecisionsLoading);
+  const setDecisionsError = useTaskStore(state => state.setDecisionsError);
   const upsertDecision = useTaskStore(state => state.upsertDecision);
   const setGeneratingTask = useTaskStore(state => state.setGeneratingTask);
 
@@ -1278,8 +1431,6 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
       socket.emit('hard_delete_task', { taskId: id, roomId });
     } else if (type === 'document') {
       socket.emit('hard_delete_document', { docId: id, roomId });
-    } else if (type === 'decision') {
-      socket.emit('hard_delete_decision', { decisionId: id, roomId });
     }
     setConfirmDelete(null);
   }, [confirmDelete, socket, roomId]);
@@ -1312,7 +1463,21 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
         setNotes([]);
       }
     });
-    socket.emit('get_decisions', { roomId }, (decisions) => setDecisions(decisions || []));
+    setDecisionsLoading(true);
+    setDecisionsError(null);
+    let decisionsSettled = false;
+    const decisionsLoadTimeout = setTimeout(() => {
+      if (decisionsSettled) return;
+      decisionsSettled = true;
+      setDecisionsLoading(false);
+      setDecisionsError('Timed out loading decisions.');
+    }, 10000);
+    socket.emit('get_decisions', { roomId }, (response) => {
+      if (decisionsSettled) return;
+      decisionsSettled = true;
+      clearTimeout(decisionsLoadTimeout);
+      handleGetDecisionsResponse(response, { setDecisions, setDecisionsLoading, setDecisionsError });
+    });
 
     // Realtime message/AI pipeline event listeners
     const handleTaskCreated = (task) => {
@@ -1417,8 +1582,9 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
 
       socket.off('task_generation_status', handleTaskGenerationStatus);
       socket.off('decision_analysis_status', handleDecisionAnalysisStatus);
+      clearTimeout(decisionsLoadTimeout);
     };
-  }, [socket, roomId, setTasks, setDocuments, setNotes, setDecisions, upsertTask, removeTask, upsertDocument, removeDocument, upsertNote, removeNote, upsertSummary, upsertDecision, setGeneratingTask]);
+  }, [socket, roomId, setTasks, setDocuments, setNotes, setDecisions, setDecisionsLoading, setDecisionsError, upsertTask, removeTask, upsertDocument, removeDocument, upsertNote, removeNote, upsertSummary, upsertDecision, setGeneratingTask]);
 
   // ── Reset state on room change ───────────────────────────
   useEffect(() => {

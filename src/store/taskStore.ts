@@ -35,6 +35,8 @@ export const useTaskStore = create<any>((set: any, get: any) => ({
   
   // Async AI pipeline processing loading states
   isGeneratingTask: false,
+  decisionsLoading: false,
+  decisionsError: null as string | null,
 
   // ─── Actions ──────────────────────────────────────────────
 
@@ -166,14 +168,20 @@ export const useTaskStore = create<any>((set: any, get: any) => ({
 
   // ─── Decision Actions ─────────────────────────────────────
 
+  setDecisionsLoading: (loading: boolean) => set({ decisionsLoading: Boolean(loading) }),
+  setDecisionsError: (error: string | null) => set({ decisionsError: error }),
+
   setDecisions: (decisionArray: any) => {
     set({
-      decisions: decisionArray.reduce((acc: any, d: any) => ({ ...acc, [d.decision_id || d.id]: d }), {})
+      decisions: (decisionArray || []).reduce((acc: any, d: any) => ({ ...acc, [d.id || d.decision_id]: d }), {}),
+      decisionsLoading: false,
+      decisionsError: null,
     });
   },
 
   upsertDecision: (decision: any) => {
-    const key = decision.decision_id || decision.id;
+    const key = decision.id || decision.decision_id;
+    if (!key) return;
     set((prev: any) => ({
       decisions: { ...prev.decisions, [key]: decision }
     }));

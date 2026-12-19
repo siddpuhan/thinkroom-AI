@@ -10,6 +10,8 @@ import { createMessageWithDeps, getMessagesWithDeps } from './controllers/messag
 import { syncUser } from './controllers/userController.js';
 import { AuthService } from './services/auth/auth.service.js';
 import { setupSocket } from './controllers/socketController.js';
+// @ts-ignore pure JS helper shared with frontend workspace
+import { handleGetDecisionsResponse, submitDecisionStateUpdate } from '../src/store/decisionActions.js';
 
 const roomA = 'room-a';
 const roomB = 'room-b';
@@ -690,4 +692,330 @@ test('migration 0009 and db.ts safely upgrade an existing room_members table bef
     assert.ok(sql.includes('room_members_role_check'));
     assert.ok(sql.includes('pg_constraint'));
   }
+});
+
+test('manual decision Confirm/Reject enforces room authorization, superseded guard, decided_at, and acks', async () => {
+  const decisionBId = '00000000-0000-4000-8000-000000000902';
+  const supersededDecisionId = '00000000-0000-4000-8000-000000000903';
+  const decisions = new Map<string, any>([
+    [decisionId, { id: decisionId, room_id: roomA, title: 'Use Postgres', description: 'Primary DB', state: 'proposed', decided_at: null, confirmed_by: null }],
+    [decisionBId, { id: decisionBId, room_id: roomB, title: 'Use Redis', description: 'Cache', state: 'proposed', decided_at: null, confirmed_by: null }],
+    [supersededDecisionId, { id: supersededDecisionId, room_id: roomA, title: 'Old DB', description: 'Replaced', state: 'superseded', decided_at: '2026-11-01T00:00:00.000Z', confirmed_by: userA }],
+  ]);
+
+  const db = {
+    async query(sql: string, values: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.startsWith('SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2')) {
+        const [r, u] = values;
+        const allowed = (r === roomA && u === userA) || (r === roomB && u === userB);
+        return { rows: allowed ? [{ '?column?': 1 }] : [] };
+      }
+      if (normalized.startsWith('SELECT * FROM decisions WHERE id = $1 AND room_id = $2 FOR UPDATE')) {
+        const row = decisions.get(String(values[0]));
+        return row && row.room_id === values[1] ? { rows: [{ ...row }] } : { rows: [] };
+      }
+      if (normalized.startsWith('UPDATE decisions SET state = $1')) {
+        const [nextState, actorId, id, r] = values as [string, string | null, string, string];
+        const row = decisions.get(id);
+        if (!row || row.room_id !== r || row.state === 'superseded') return { rows: [] };
+        row.state = nextState;
+        row.decided_at = nextState === 'confirmed' ? (row.decided_at || '2026-12-19T10:00:00.000Z') : null;
+        row.confirmed_by = nextState === 'confirmed' ? (actorId || row.confirmed_by) : null;
+        return { rows: [{ ...row }] };
+      }
+      if (normalized.startsWith('INSERT INTO ai_extraction_events')) {
+        throw new Error('Manual decision update must not fabricate AI extraction events');
+      }
+      return { rows: [] };
+    }
+  };
+
+  const middlewares: Array<(socket: any, next: (err?: Error) => void) => Promise<void>> = [];
+  let connectionHandler: ((socket: any) => void) | null = null;
+  const emitted: Array<{ room: string; event: string; payload: any }> = [];
+
+  setupSocket(
+    {
+      use(fn: any) { middlewares.push(fn); },
+      on(ev: string, fn: any) { if (ev === 'connection') connectionHandler = fn; },
+      to(room: string) {
+        return { emit(event: string, payload: any) { emitted.push({ room, event, payload }); } };
+      }
+    } as any,
+    {
+      db,
+      verifyToken: async (token: string) => {
+        if (token === 'token-a') return { id: userA, email: 'a@example.com' };
+        if (token === 'token-b') return { id: userB, email: 'b@example.com' };
+        throw new Error('Invalid token');
+      }
+    }
+  );
+
+  function createSock(id: string, token: string, joinedRooms: string[]) {
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const sock: any = {
+      id,
+      handshake: { auth: { token } },
+      rooms: new Set([id, ...joinedRooms]),
+      on(ev: string, fn: any) { handlers.set(ev, fn); },
+      async join(r: string) { sock.rooms.add(r); },
+      leave(r: string) { sock.rooms.delete(r); },
+      emit() {},
+      to(r: string) { return { emit(ev: string, p: any) { emitted.push({ room: r, event: ev, payload: p }); } }; },
+      async trigger(ev: string, ...args: any[]) { return handlers.get(ev)?.(...args); }
+    };
+    return sock;
+  }
+
+  const sockA = createSock('sa', 'token-a', [roomA]);
+  await middlewares[0](sockA, (err) => assert.ifError(err));
+  connectionHandler!(sockA);
+
+  const sockB = createSock('sb', 'token-b', [roomB]);
+  await middlewares[0](sockB, (err) => assert.ifError(err));
+  connectionHandler!(sockB);
+
+  // Authorized Confirm sets state=confirmed, decided_at, confirmed_by, and broadcasts decision_updated
+  let confirmAck: any;
+  await sockA.trigger('update_decision_state', { decisionId, state: 'confirmed', roomId: roomA }, (res: any) => { confirmAck = res; });
+  assert.equal(confirmAck.success, true);
+  assert.equal(confirmAck.decision.state, 'confirmed');
+  assert.equal(confirmAck.decision.confirmed_by, userA);
+  assert.ok(confirmAck.decision.decided_at);
+  assert.equal(emitted.at(-1)?.event, 'decision_updated');
+  assert.equal(emitted.at(-1)?.room, roomA);
+
+  // Authorized Reject clears decided_at and confirmed_by
+  let rejectAck: any;
+  await sockA.trigger('update_decision_state', { decisionId, state: 'rejected', roomId: roomA }, (res: any) => { rejectAck = res; });
+  assert.equal(rejectAck.success, true);
+  assert.equal(rejectAck.decision.state, 'rejected');
+  assert.equal(rejectAck.decision.decided_at, null);
+  assert.equal(rejectAck.decision.confirmed_by, null);
+
+  // Invalid IDs and invalid state are rejected
+  let badIdAck: any;
+  await sockA.trigger('update_decision_state', { decisionId: 'bad-id', state: 'confirmed', roomId: roomA }, (res: any) => { badIdAck = res; });
+  assert.equal(badIdAck.success, false);
+
+  let badStateAck: any;
+  await sockA.trigger('update_decision_state', { decisionId, state: 'superseded', roomId: roomA }, (res: any) => { badStateAck = res; });
+  assert.equal(badStateAck.success, false);
+
+  // Cross-room denial: userA cannot confirm roomB's decision even while supplying roomA, and userB cannot touch roomA
+  let crossAck1: any;
+  await sockA.trigger('update_decision_state', { decisionId: decisionBId, state: 'confirmed', roomId: roomA }, (res: any) => { crossAck1 = res; });
+  assert.equal(crossAck1.success, false);
+
+  let crossAck2: any;
+  await sockB.trigger('update_decision_state', { decisionId, state: 'confirmed', roomId: roomA }, (res: any) => { crossAck2 = res; });
+  assert.equal(crossAck2.success, false);
+
+  // Superseded decision cannot be modified
+  let supersededAck: any;
+  await sockA.trigger('update_decision_state', { decisionId: supersededDecisionId, state: 'confirmed', roomId: roomA }, (res: any) => { supersededAck = res; });
+  assert.equal(supersededAck.success, false);
+  assert.match(supersededAck.error, /Superseded/);
+});
+
+test('AITaskWorkspace exposes Decisions tab and removes unreachable decision archive/delete emits', () => {
+  const workspace = fs.readFileSync(new URL('../src/components/tasks/AITaskWorkspace.jsx', import.meta.url), 'utf8');
+  const actionsSource = fs.readFileSync(new URL('../src/store/decisionActions.js', import.meta.url), 'utf8');
+  const storeSource = fs.readFileSync(new URL('../src/store/taskStore.ts', import.meta.url), 'utf8');
+
+  assert.ok(workspace.includes("setActiveTab('decisions')"));
+  assert.ok(workspace.includes('AIDecisionSection'));
+  assert.ok(workspace.includes('submitDecisionStateUpdate'));
+  assert.ok(actionsSource.includes("socket.emit('update_decision_state'"));
+  assert.ok(workspace.includes('✓ Confirm'));
+  assert.ok(workspace.includes('✕ Reject'));
+  assert.equal(workspace.includes("socket.emit('toggle_archive_decision'"), false);
+  assert.equal(workspace.includes("socket.emit('restore_decision'"), false);
+  assert.equal(workspace.includes("socket.emit('hard_delete_decision'"), false);
+
+  assert.ok(storeSource.includes('decisionsLoading'));
+  assert.ok(storeSource.includes('decisionsError'));
+  assert.ok(workspace.includes('decisions.length === 0 && !decisionsError'));
+});
+
+test('get_decisions distinguishes successful empty room from server error and authorization failure', async () => {
+  let failDb = false;
+  const db = {
+    async query(sql: string, values: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.startsWith('SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2')) {
+        return values[0] === roomA && values[1] === userA ? { rows: [{ '?column?': 1 }] } : { rows: [] };
+      }
+      if (normalized.startsWith('SELECT * FROM decisions WHERE room_id = $1')) {
+        if (failDb) throw new Error('DB read timeout');
+        return { rows: [] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  const middlewares: any[] = [];
+  let onConnection: any = null;
+  setupSocket(
+    {
+      use: (fn: any) => middlewares.push(fn),
+      on: (ev: string, fn: any) => { if (ev === 'connection') onConnection = fn; },
+      to: () => ({ emit: () => {} })
+    } as any,
+    { db, verifyToken: async () => ({ id: userA, email: 'a@example.com' }) }
+  );
+
+  const handlers = new Map<string, (...args: any[]) => any>();
+  const sock: any = {
+    id: 'sa-get',
+    handshake: { auth: { token: 'ok' } },
+    rooms: new Set(['sa-get', roomA]),
+    on: (ev: string, fn: any) => handlers.set(ev, fn),
+    emit: () => {}
+  };
+  await middlewares[0](sock, (err: any) => assert.ifError(err));
+  onConnection(sock);
+
+  function createDecisionStoreMirror() {
+    const state = { decisions: {} as Record<string, any>, decisionsLoading: true, decisionsError: null as string | null };
+    return {
+      state,
+      setDecisions(arr: any[]) {
+        state.decisions = arr.reduce((acc, d) => ({ ...acc, [d.id]: d }), {});
+        state.decisionsLoading = false;
+        state.decisionsError = null;
+      },
+      setDecisionsLoading(v: boolean) { state.decisionsLoading = v; },
+      setDecisionsError(e: string | null) { state.decisionsError = e; },
+      upsertDecision(d: any) { state.decisions[d.id] = d; },
+    };
+  }
+  const store = createDecisionStoreMirror();
+
+  // 1. Successful empty load
+  let emptyRes: any;
+  await handlers.get('get_decisions')!({ roomId: roomA }, (res: any) => { emptyRes = res; });
+  assert.deepEqual(emptyRes, { success: true, decisions: [] });
+  handleGetDecisionsResponse(emptyRes, store);
+  assert.equal(store.state.decisionsLoading, false);
+  assert.equal(store.state.decisionsError, null);
+
+  // 2. Server error returns distinguishable failure
+  failDb = true;
+  let errRes: any;
+  await handlers.get('get_decisions')!({ roomId: roomA }, (res: any) => { errRes = res; });
+  assert.equal(errRes.success, false);
+  assert.equal(errRes.error, 'Failed to load decisions');
+  handleGetDecisionsResponse(errRes, store);
+  assert.equal(store.state.decisionsLoading, false);
+  assert.equal(store.state.decisionsError, 'Failed to load decisions');
+
+  // 3. Unauthorized room returns distinguishable failure
+  failDb = false;
+  let unauthRes: any;
+  await handlers.get('get_decisions')!({ roomId: roomB }, (res: any) => { unauthRes = res; });
+  assert.equal(unauthRes.success, false);
+  assert.equal(unauthRes.error, 'Unauthorized room access');
+});
+
+test('decision UI submission prevents duplicates, handles missing ack/disconnect, and preserves newer decision_updated on failure', async () => {
+  const initialDecision = { id: decisionId, room_id: roomA, title: 'Use Postgres', description: 'Primary', state: 'proposed', decided_at: null };
+  const newerDecision = { id: decisionId, room_id: roomA, title: 'Use Postgres', description: 'Primary', state: 'confirmed', decided_at: '2026-12-19T12:00:00.000Z' };
+  const storeState = { decisions: { [decisionId]: initialDecision } as Record<string, any>, decisionsError: null as string | null };
+  const setDecisionsError = (err: string | null) => { storeState.decisionsError = err; };
+  const upsertDecision = (d: any) => { storeState.decisions[d.id] = d; };
+
+  let pendingId: string | null = null;
+  let savedAckCb: ((ack: any) => void) | null = null;
+  const listeners = new Map<string, Set<() => void>>();
+  let emitCount = 0;
+
+  const fakeSocket = {
+    on(ev: string, fn: () => void) {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev)!.add(fn);
+    },
+    off(ev: string, fn: () => void) {
+      listeners.get(ev)?.delete(fn);
+    },
+    emit(_ev: string, _payload: any, cb: (ack: any) => void) {
+      emitCount++;
+      savedAckCb = cb;
+    }
+  };
+
+  // Start Confirm; duplicate submission while pending is blocked
+  const started = submitDecisionStateUpdate({
+    socket: fakeSocket,
+    roomId: roomA,
+    decisionId,
+    nextState: 'confirmed',
+    currentDecision: initialDecision,
+    pendingId,
+    setPendingId: (id) => { pendingId = id; },
+    setDecisionsError,
+    upsertDecision,
+    timeoutMs: 50,
+  });
+  assert.equal(started, true);
+  assert.equal(pendingId, decisionId);
+
+  const duplicate = submitDecisionStateUpdate({
+    socket: fakeSocket,
+    roomId: roomA,
+    decisionId,
+    nextState: 'rejected',
+    currentDecision: initialDecision,
+    pendingId,
+    setPendingId: (id) => { pendingId = id; },
+    setDecisionsError,
+    upsertDecision,
+    timeoutMs: 50,
+  });
+  assert.equal(duplicate, false);
+  assert.equal(emitCount, 1);
+
+  // Another user's real-time decision_updated arrives while our ack is in flight
+  upsertDecision(newerDecision);
+  // Our action fails: must NOT overwrite newerDecision with initialDecision
+  savedAckCb!({ success: false, error: 'Superseded or conflict' });
+  assert.equal(pendingId, null);
+  assert.equal(storeState.decisions[decisionId].state, 'confirmed');
+  assert.equal(storeState.decisionsError, 'Superseded or conflict');
+
+  // Missing acknowledgement (timeout) clears pendingId and sets error
+  submitDecisionStateUpdate({
+    socket: fakeSocket,
+    roomId: roomA,
+    decisionId,
+    nextState: 'rejected',
+    currentDecision: newerDecision,
+    pendingId,
+    setPendingId: (id) => { pendingId = id; },
+    setDecisionsError,
+    upsertDecision,
+    timeoutMs: 15,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(pendingId, null);
+  assert.match(storeState.decisionsError || '', /timed out/i);
+
+  // Disconnect clears pendingId and sets error
+  submitDecisionStateUpdate({
+    socket: fakeSocket,
+    roomId: roomA,
+    decisionId,
+    nextState: 'rejected',
+    currentDecision: newerDecision,
+    pendingId,
+    setPendingId: (id) => { pendingId = id; },
+    setDecisionsError,
+    upsertDecision,
+    timeoutMs: 5000,
+  });
+  for (const fn of listeners.get('disconnect') || []) fn();
+  assert.equal(pendingId, null);
+  assert.match(storeState.decisionsError || '', /Disconnected/i);
 });

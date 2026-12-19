@@ -46,6 +46,49 @@ export class DecisionService {
     return result.rows[0];
   }
 
+  static async updateManualState(
+    decisionId: string,
+    newState: 'confirmed' | 'rejected',
+    roomId: string,
+    actorUserId: string | null,
+    client: any
+  ) {
+    if (newState !== 'confirmed' && newState !== 'rejected') {
+      throw new Error(`Invalid decision state: ${newState}`);
+    }
+
+    const existing = await client.query(
+      `SELECT * FROM decisions WHERE id = $1 AND room_id = $2 FOR UPDATE`,
+      [decisionId, roomId]
+    );
+    const current = existing.rows[0];
+    if (!current) {
+      throw new Error(`Decision ${decisionId} not found in room ${roomId}`);
+    }
+    if (current.state === 'superseded') {
+      throw new Error('Superseded decisions cannot be modified');
+    }
+
+    const safeActorId = actorUserId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actorUserId)
+      ? actorUserId
+      : null;
+
+    const result = await client.query(
+      `UPDATE decisions
+       SET state = $1,
+           decided_at = CASE WHEN $1 = 'confirmed' THEN COALESCE(decided_at, NOW()) ELSE NULL END,
+           confirmed_by = CASE WHEN $1 = 'confirmed' THEN COALESCE($2::uuid, confirmed_by) ELSE NULL END,
+           updated_at = NOW()
+       WHERE id = $3 AND room_id = $4 AND state <> 'superseded'
+       RETURNING *`,
+      [newState, safeActorId, decisionId, roomId]
+    );
+    if (!result.rows[0]) {
+      throw new Error('Superseded decisions cannot be modified');
+    }
+    return result.rows[0];
+  }
+
   static async supersede(roomId: string, event: Extract<ExtractionEvent, { event_type: 'supersede_decision' }>, client: any) {
     // Atomically claim supersession on a non-superseded decision so concurrent requests or retries cannot double-replace it.
     const superseded = await client.query(

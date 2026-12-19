@@ -318,10 +318,50 @@ export const setupSocket = (io: Server, deps?: SocketSetupDeps) => {
           resolveDB()
         );
         const decisions = await DecisionService.getByRoom(authorizedRoomId, resolveDB());
-        if (typeof callback === 'function') callback(decisions);
+        if (typeof callback === 'function') callback({ success: true, decisions });
       } catch (err: any) {
         console.error(`[SOCKET] get_decisions error:`, err?.message);
-        if (typeof callback === 'function') callback([]);
+        const safeError = err?.message === 'Unauthorized room access'
+          ? 'Unauthorized room access'
+          : 'Failed to load decisions';
+        if (typeof callback === 'function') callback({ success: false, error: safeError });
+      }
+    });
+
+    socket.on("update_decision_state", async ({ decisionId, state, roomId } = {}, callback) => {
+      try {
+        if (!RoomAuthorizationService.isValidUuid(decisionId)) {
+          if (typeof callback === 'function') callback({ success: false, error: 'Invalid decisionId' });
+          return;
+        }
+        if (state !== 'confirmed' && state !== 'rejected') {
+          if (typeof callback === 'function') callback({ success: false, error: 'Invalid decision state' });
+          return;
+        }
+        const db = resolveDB();
+        const authorizedRoomId = await RoomAuthorizationService.requireAuthorizedSocketRoom(
+          socket as any,
+          roomId,
+          db
+        );
+        const updatedDecision = await DecisionService.updateManualState(
+          decisionId.trim(),
+          state,
+          authorizedRoomId,
+          getUserId(),
+          db
+        );
+        io.to(authorizedRoomId).emit("decision_updated", updatedDecision);
+        MemoryService.triggerBackgroundRebuild(authorizedRoomId);
+        if (typeof callback === 'function') callback({ success: true, decision: updatedDecision });
+      } catch (err: any) {
+        console.error(`[SOCKET] ❌ update_decision_state error:`, err?.message);
+        const safeError = err?.message === 'Unauthorized room access'
+          ? 'Unauthorized room access'
+          : err?.message === 'Superseded decisions cannot be modified'
+            ? 'Superseded decisions cannot be modified'
+            : 'Failed to update decision state';
+        if (typeof callback === 'function') callback({ success: false, error: safeError });
       }
     });
 
