@@ -118,7 +118,14 @@ export class TaskService {
     }
     await this.recordSourcesStrict(event.target_task_id, event.evidence_message_ids, client);
     for (const change of changes) {
-      if (change.recordFieldActivity !== false && String(change.previous ?? '') !== String(change.value ?? '')) {
+      const sameDeadlineInstant =
+        change.field === 'deadline' &&
+        change.previous &&
+        change.value &&
+        !Number.isNaN(new Date(change.previous as any).getTime()) &&
+        !Number.isNaN(new Date(change.value as any).getTime()) &&
+        new Date(change.previous as any).getTime() === new Date(change.value as any).getTime();
+      if (change.recordFieldActivity !== false && !sameDeadlineInstant && String(change.previous ?? '') !== String(change.value ?? '')) {
         await this.recordActivity(event.target_task_id, 'field_updated', {
           field: change.field, previous_value: change.previous, new_value: change.value,
           evidence_message_ids: event.evidence_message_ids
@@ -147,11 +154,11 @@ export class TaskService {
     const status = event.payload.status;
     const result = await client.query(
       `UPDATE tasks SET status = $1,
-         completed_at = CASE WHEN $1 = 'completed' THEN NOW() ELSE NULL END,
-         cancelled_at = CASE WHEN $1 = 'cancelled' THEN NOW() ELSE NULL END,
-         blocked_at = CASE WHEN $1 = 'blocked' THEN NOW() ELSE NULL END,
-         updated_at = NOW() WHERE id = $2 RETURNING *`,
-      [status, event.target_task_id]
+         completed_at = CASE WHEN $1 = 'completed' THEN COALESCE(completed_at, NOW()) ELSE NULL END,
+         cancelled_at = CASE WHEN $1 = 'cancelled' THEN COALESCE(cancelled_at, NOW()) ELSE NULL END,
+         blocked_at = CASE WHEN $1 = 'blocked' THEN COALESCE(blocked_at, NOW()) ELSE NULL END,
+         updated_at = NOW() WHERE id = $2 AND room_id = $3 RETURNING *`,
+      [status, event.target_task_id, roomId]
     );
     await this.recordSourcesStrict(event.target_task_id, event.evidence_message_ids, client);
     await this.recordActivity(event.target_task_id, 'status_updated', {
@@ -202,18 +209,6 @@ export class TaskService {
           { title, assignedTo, deadline },
           { title: candidate.title, assigned_to_name: candidate.assigned_to_name, deadline: candidate.deadline },
           undefined
-        )
-      ) {
-        return candidate;
-      }
-    }
-
-    // 3. Strict match check
-    for (const candidate of candidates) {
-      if (
-        areTasksSimilar(
-          { title, assignedTo, deadline },
-          { title: candidate.title, assigned_to_name: candidate.assigned_to_name, deadline: candidate.deadline }
         )
       ) {
         return candidate;
@@ -384,7 +379,11 @@ export class TaskService {
     }
 
     const result = await db.query(`
-      UPDATE tasks SET status = $1, updated_at = CURRENT_TIMESTAMP
+      UPDATE tasks SET status = $1,
+        completed_at = CASE WHEN $1 = 'completed' THEN COALESCE(completed_at, NOW()) ELSE NULL END,
+        cancelled_at = CASE WHEN $1 = 'cancelled' THEN COALESCE(cancelled_at, NOW()) ELSE NULL END,
+        blocked_at = CASE WHEN $1 = 'blocked' THEN COALESCE(blocked_at, NOW()) ELSE NULL END,
+        updated_at = CURRENT_TIMESTAMP
       WHERE id = $2 AND room_id = $3 RETURNING *
     `, [newStatus, taskId, roomId]);
 

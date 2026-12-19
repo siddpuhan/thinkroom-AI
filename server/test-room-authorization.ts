@@ -178,9 +178,9 @@ test('decision supersession scopes both lookup and final mutation to the room', 
   const client = { query: async (sql: string, values: unknown[] = []) => {
     const normalized = sql.replace(/\s+/g, ' ').trim();
     statements.push({ sql: normalized, values });
-    if (normalized.startsWith('SELECT * FROM decisions')) {
+    if (normalized.startsWith("UPDATE decisions SET state = 'superseded'")) {
       return values[0] === decisionId && values[1] === roomA
-        ? { rows: [{ id: decisionId, room_id: roomA }] }
+        ? { rows: [{ id: decisionId, room_id: roomA, state: 'superseded' }] }
         : { rows: [] };
     }
     if (normalized.startsWith('INSERT INTO decisions')) return { rows: [{ id: 'replacement', room_id: roomA }] };

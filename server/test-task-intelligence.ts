@@ -355,7 +355,7 @@ test("decision supersession preserves the old record and links the replacement",
   const queries: Array<{ sql: string; values: unknown[] }> = [];
   const client = { query: async (sql: string, values: unknown[] = []) => {
     queries.push({ sql: sql.replace(/\s+/g, " ").trim(), values });
-    if (sql.includes("SELECT * FROM decisions")) return { rows: [{ id: decisionId, state: "confirmed" }] };
+    if (sql.includes("UPDATE decisions SET state = 'superseded'")) return { rows: [{ id: decisionId, state: "superseded" }] };
     if (sql.includes("INSERT INTO decisions")) return { rows: [{ id: "00000000-0000-4000-8000-000000000005", state: "confirmed", supersedes_decision_id: decisionId }] };
     return { rows: [] };
   }};
@@ -445,4 +445,186 @@ test("assignment resolution requires the exact authenticated user ID and canonic
   assert.equal(resolveObservedAssignee(observed, { user_id: userId, display_name: "Siddharth" })?.user_id, userId);
   assert.equal(resolveObservedAssignee(observed, { user_id: userId, display_name: "Sid" }), null);
   assert.equal(resolveObservedAssignee(observed, { user_id: "00000000-0000-4000-8000-000000000098", display_name: "Siddharth" }), null);
+});
+
+test("applyStatusEvent and updateStatus scope writes by room_id and preserve original completed_at on repeated updates", async () => {
+  const originalCompletedAt = "2026-11-10T10:00:00.000Z";
+  let currentStatus = "pending";
+  let currentCompletedAt: string | null = null;
+  const updateQueries: Array<{ sql: string; values: unknown[] }> = [];
+  const client = {
+    async query(sql: string, values: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized.startsWith("SELECT * FROM tasks WHERE id = $1 AND room_id = $2")) {
+        return values[0] === taskId && values[1] === roomId
+          ? { rows: [{ id: taskId, room_id: roomId, status: currentStatus, completed_at: currentCompletedAt }] }
+          : { rows: [] };
+      }
+      if (normalized.startsWith("UPDATE tasks SET status = $1")) {
+        updateQueries.push({ sql: normalized, values });
+        if (values[1] !== taskId || values[2] !== roomId) return { rows: [] };
+        currentStatus = String(values[0]);
+        currentCompletedAt = currentStatus === "completed" ? (currentCompletedAt || originalCompletedAt) : null;
+        return { rows: [{ id: taskId, room_id: roomId, status: currentStatus, completed_at: currentCompletedAt }] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  // UI updateStatus sets completed_at and preserves it on repeated completed update
+  const firstUi = await TaskService.updateStatus(taskId, "completed", roomId, userId, client);
+  assert.equal(firstUi.completed_at, originalCompletedAt);
+  const secondUi = await TaskService.updateStatus(taskId, "completed", roomId, userId, client);
+  assert.equal(secondUi.completed_at, originalCompletedAt);
+
+  // AI applyStatusEvent scopes UPDATE by room_id and clears completed_at when reopened/blocked
+  const aiStatus = event({
+    schema_version: "2.0",
+    event_type: "change_task_status",
+    target_task_id: taskId,
+    confidence: 0.9,
+    evidence_message_ids: [messageId],
+    payload: { status: "blocked", reason: "Waiting on API key" }
+  });
+  const blocked = await TaskService.applyStatusEvent(roomId, aiStatus, client);
+  assert.equal(blocked.action, "status_changed");
+  assert.equal(blocked.task.completed_at, null);
+  for (const q of updateQueries) {
+    assert.match(q.sql, /WHERE id = \$2 AND room_id = \$3/);
+    assert.match(q.sql, /COALESCE\(completed_at, NOW\(\)\)/);
+  }
+});
+
+test("applyUpdateEvent does not emit spurious field_updated when deadline instant is unchanged", async () => {
+  const activities: any[] = [];
+  const client = {
+    async query(sql: string, values: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized.startsWith("SELECT * FROM tasks WHERE id = $1 AND room_id = $2")) {
+        return {
+          rows: [{
+            id: taskId,
+            room_id: roomId,
+            status: "pending",
+            title: "Ship API",
+            deadline: new Date("2026-11-20T23:59:59.000Z"),
+            deadline_precision: "date",
+            deadline_timezone: "UTC",
+            deadline_source_text: "Friday"
+          }]
+        };
+      }
+      if (normalized.startsWith("UPDATE tasks SET")) return { rows: [{ id: taskId, room_id: roomId }] };
+      if (normalized.startsWith("INSERT INTO task_activity")) activities.push(JSON.parse(String(values[2])));
+      return { rows: [] };
+    }
+  };
+
+  const sameInstantUpdate = event({
+    schema_version: "2.0",
+    event_type: "update_task",
+    target_task_id: taskId,
+    confidence: 0.9,
+    evidence_message_ids: [messageId],
+    payload: {
+      title: "Ship API v2",
+      deadline: { iso: "2026-11-20T23:59:59+00:00", precision: "date", timezone: "UTC", source_text: "Friday" }
+    }
+  });
+  await TaskService.applyUpdateEvent(roomId, sameInstantUpdate, client);
+  assert.deepEqual(activities.map(a => a.field), ["title"]);
+});
+
+test("decision update clears decided_at on reversal, rejects superseded decisions, and supersede is atomic", async () => {
+  const decisionId = "00000000-0000-4000-8000-000000000004";
+  let state = "confirmed";
+  let decidedAt: string | null = "2026-11-01T12:00:00.000Z";
+  let replacementsInserted = 0;
+
+  const client = {
+    async query(sql: string, values: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized.startsWith("SELECT * FROM decisions WHERE id = $1 AND room_id = $2")) {
+        return values[0] === decisionId && values[1] === roomId
+          ? { rows: [{ id: decisionId, room_id: roomId, state, decided_at: decidedAt }] }
+          : { rows: [] };
+      }
+      if (normalized.startsWith("UPDATE decisions SET title =")) {
+        if (state === "superseded") return { rows: [] };
+        state = String(values[2] || state);
+        if (state === "proposed" || state === "rejected") decidedAt = null;
+        return { rows: [{ id: decisionId, room_id: roomId, state, decided_at: decidedAt }] };
+      }
+      if (normalized.startsWith("UPDATE decisions SET state = 'superseded'")) {
+        if (values[0] !== decisionId || values[1] !== roomId || state === "superseded") return { rows: [] };
+        state = "superseded";
+        return { rows: [{ id: decisionId, room_id: roomId, state }] };
+      }
+      if (normalized.startsWith("INSERT INTO decisions")) {
+        replacementsInserted++;
+        return { rows: [{ id: `rep-${replacementsInserted}`, room_id: roomId, state: "confirmed", supersedes_decision_id: decisionId }] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  // Reversing confirmed -> rejected clears decided_at
+  const reversed = await DecisionService.update(roomId, event({
+    schema_version: "2.0",
+    event_type: "update_decision",
+    target_decision_id: decisionId,
+    confidence: 0.9,
+    evidence_message_ids: [messageId],
+    payload: { state: "rejected" }
+  }), client);
+  assert.equal(reversed.state, "rejected");
+  assert.equal(reversed.decided_at, null);
+
+  // Concurrent/repeated supersession produces exactly 1 replacement
+  const supersedeEv = event({
+    schema_version: "2.0",
+    event_type: "supersede_decision",
+    target_decision_id: decisionId,
+    confidence: 0.95,
+    evidence_message_ids: [messageId],
+    payload: { replacement: { title: "Use Postgres", description: "Postgres selected", state: "confirmed" } }
+  });
+  const [r1, r2] = await Promise.all([
+    DecisionService.supersede(roomId, supersedeEv, client),
+    DecisionService.supersede(roomId, supersedeEv, client)
+  ]);
+  assert.equal([r1, r2].filter(Boolean).length, 1);
+  assert.equal(replacementsInserted, 1);
+
+  // Updates to superseded decisions are rejected
+  const afterSupersede = await DecisionService.update(roomId, event({
+    schema_version: "2.0",
+    event_type: "update_decision",
+    target_decision_id: decisionId,
+    confidence: 0.9,
+    evidence_message_ids: [messageId],
+    payload: { state: "confirmed" }
+  }), client);
+  assert.equal(afterSupersede, null);
+});
+
+test("DeadlineService normalizes today, tomorrow, and end of day across DST boundaries", () => {
+  // Spring-forward day in America/New_York (2026-03-08: 02:00 EST -> 03:00 EDT)
+  const springMorning = new Date("2026-03-08T06:00:00Z"); // 01:00 EST (-05:00) on 2026-03-08
+  const springToday = DeadlineService.normalizeRelativeDateOnly("today", springMorning, "America/New_York");
+  assert.equal(springToday?.iso, "2026-03-08T23:59:59-04:00");
+  assert.equal(DeadlineService.validate(springToday!), null);
+
+  const springEod = DeadlineService.normalizeRelativeDateOnly("by end of day", springMorning, "America/New_York");
+  assert.equal(springEod?.iso, "2026-03-08T23:59:59-04:00");
+
+  // Fall-back day in America/New_York (2026-11-01: 02:00 EDT -> 01:00 EST)
+  const fallMorning = new Date("2026-11-01T05:00:00Z"); // 01:00 EDT (-04:00) on 2026-11-01
+  const fallToday = DeadlineService.normalizeRelativeDateOnly("eod", fallMorning, "America/New_York");
+  assert.equal(fallToday?.iso, "2026-11-01T23:59:59-05:00");
+  assert.equal(DeadlineService.validate(fallToday!), null);
+
+  const fallTomorrow = DeadlineService.normalizeRelativeDateOnly("by tomorrow", fallMorning, "America/New_York");
+  assert.equal(fallTomorrow?.iso, "2026-11-02T23:59:59-05:00");
+  assert.equal(DeadlineService.validate(fallTomorrow!), null);
 });

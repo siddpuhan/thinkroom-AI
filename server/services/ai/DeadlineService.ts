@@ -34,9 +34,13 @@ function timezoneOffsetAt(date: Date, timezone: string): string | null {
 export class DeadlineService {
   static normalizeRelativeDateOnly(sourceText: string, observedAt: Date, timezone: string): DeadlineCandidate | null {
     if (!isValidTimezone(timezone) || Number.isNaN(observedAt.getTime())) return null;
+    const normalizedText = sourceText.trim().toLowerCase();
     const weekdayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-    const match = sourceText.trim().toLowerCase().match(/^(?:by\s+|on\s+)?(?:(this|next)\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)$/);
-    if (!match) return null;
+    const relativeDayMatch = normalizedText.match(/^(?:by\s+|on\s+|at\s+)?(today|tomorrow|eod|end of day)$/);
+    const weekdayMatch = relativeDayMatch
+      ? null
+      : normalizedText.match(/^(?:by\s+|on\s+)?(?:(this|next)\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)$/);
+    if (!relativeDayMatch && !weekdayMatch) return null;
 
     const observedParts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
       timeZone: timezone,
@@ -45,10 +49,16 @@ export class DeadlineService {
       month: "2-digit",
       day: "2-digit"
     }).formatToParts(observedAt).map(part => [part.type, part.value]));
-    const observedWeekday = weekdayNames.indexOf(observedParts.weekday.toLowerCase());
-    const targetWeekday = weekdayNames.indexOf(match[2]);
-    let dayDelta = (targetWeekday - observedWeekday + 7) % 7;
-    if (match[1] === "next") dayDelta = dayDelta === 0 ? 7 : dayDelta + 7;
+
+    let dayDelta = 0;
+    if (relativeDayMatch) {
+      dayDelta = relativeDayMatch[1] === "tomorrow" ? 1 : 0;
+    } else if (weekdayMatch) {
+      const observedWeekday = weekdayNames.indexOf(observedParts.weekday.toLowerCase());
+      const targetWeekday = weekdayNames.indexOf(weekdayMatch[2]);
+      dayDelta = (targetWeekday - observedWeekday + 7) % 7;
+      if (weekdayMatch[1] === "next") dayDelta = dayDelta === 0 ? 7 : dayDelta + 7;
+    }
 
     const targetDate = new Date(Date.UTC(
       Number(observedParts.year),
@@ -63,10 +73,12 @@ export class DeadlineService {
       day: "2-digit"
     }).formatToParts(targetDate).map(part => [part.type, part.value]));
     const localDate = `${targetParts.year}-${targetParts.month}-${targetParts.day}`;
-    const offset = timezoneOffsetAt(targetDate, timezone);
-    if (!offset) return null;
+    const initialOffset = timezoneOffsetAt(targetDate, timezone);
+    if (!initialOffset) return null;
+    const candidateIso = `${localDate}T23:59:59${initialOffset}`;
+    const resolvedOffset = timezoneOffsetAt(new Date(candidateIso), timezone) || initialOffset;
     return {
-      iso: `${localDate}T23:59:59${offset}`,
+      iso: `${localDate}T23:59:59${resolvedOffset}`,
       precision: "date",
       timezone,
       source_text: sourceText

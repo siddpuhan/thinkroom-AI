@@ -233,7 +233,7 @@ test("mocked provider commitments preserve event semantics, evidence, assignment
       message: "I'll review the pull request tomorrow.",
       title: "Review pull request",
       deadline: { iso: "2026-11-16T23:59:59Z", precision: "date", timezone: "UTC", source_text: "tomorrow" },
-      expectedDeadline: "2026-11-16T23:59:59Z"
+      expectedDeadline: "2026-11-16T23:59:59+00:00"
     },
     {
       message: "I will prepare the API documentation.",
