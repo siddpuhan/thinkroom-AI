@@ -14,6 +14,7 @@ import { submitTaskStatusUpdate, submitTaskDetailsUpdate } from '../../store/tas
 import { useSupabase } from '../SupabaseProvider';
 import { API_BASE_URL } from '../../apiConfig';
 import { NotesSection } from './NotesSection';
+import { SourceEvidencePanel } from './SourceEvidencePanel';
 import './AITaskWorkspace.css';
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -342,6 +343,13 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
           </button>
         )}
       </div>
+
+      <SourceEvidencePanel
+        itemType="task"
+        itemId={task.id}
+        socket={socket}
+        roomId={roomId}
+      />
     </motion.div>
   );
 });
@@ -1059,7 +1067,7 @@ const formatDecisionDate = (value) => {
   });
 };
 
-const AIDecisionCard = memo(({ decision, isPending, onUpdateState }) => {
+const AIDecisionCard = memo(({ decision, isPending, onUpdateState, socket, roomId }) => {
   const meta = DECISION_STATE_META[decision.state] || DECISION_STATE_META.proposed;
   const decidedLabel = formatDecisionDate(decision.decided_at);
   const createdLabel = formatDecisionDate(decision.created_at || decision.updated_at);
@@ -1116,6 +1124,13 @@ const AIDecisionCard = memo(({ decision, isPending, onUpdateState }) => {
           </button>
         </div>
       )}
+
+      <SourceEvidencePanel
+        itemType="decision"
+        itemId={decisionId}
+        socket={socket}
+        roomId={roomId}
+      />
     </motion.div>
   );
 });
@@ -1195,6 +1210,8 @@ const AIDecisionSection = memo(({ socket, roomId }) => {
                 decision={decision}
                 isPending={pendingId === id}
                 onUpdateState={handleUpdateState}
+                socket={socket}
+                roomId={roomId}
               />
             );
           })}

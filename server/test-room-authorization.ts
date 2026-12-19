@@ -14,6 +14,9 @@ import { setupSocket } from './controllers/socketController.js';
 import { handleGetDecisionsResponse, submitDecisionStateUpdate } from '../src/store/decisionActions.js';
 // @ts-ignore pure JS helper shared with frontend workspace
 import { submitTaskStatusUpdate, submitTaskDetailsUpdate } from '../src/store/taskActions.js';
+import { SourceEvidenceService } from './services/provenance/SourceEvidenceService.js';
+// @ts-ignore pure JS helper shared with frontend workspace
+import { loadItemSources } from '../src/store/sourceEvidenceActions.js';
 
 const roomA = 'room-a';
 const roomB = 'room-b';
@@ -1520,4 +1523,259 @@ test('TaskService.updateManualDetails rolls back task and assignments on assignm
   assert.equal(committedTask.title, 'Concurrent final');
   assert.equal(committedTask.priority, 'low');
   assert.equal(releaseCount, 5);
+});
+
+test('SourceEvidenceService and get_item_sources enforce room isolation, provenance ordering, deleted/cross-room filtering, and invalid input rejection', async () => {
+  const userMember = '00000000-0000-4000-8000-000000000a01';
+  const userOutsider = '00000000-0000-4000-8000-000000000a02';
+  const taskItemId = '00000000-0000-4000-8000-000000000b01';
+  const decisionItemId = '00000000-0000-4000-8000-000000000b02';
+  const noteItemId = '00000000-0000-4000-8000-000000000b03';
+  const emptyTaskId = '00000000-0000-4000-8000-000000000b04';
+  const deletedOnlyTaskId = '00000000-0000-4000-8000-000000000b05';
+  const roomBTaskId = '00000000-0000-4000-8000-000000000b06';
+
+  const msg1 = '00000000-0000-4000-8000-000000000c01';
+  const msg2 = '00000000-0000-4000-8000-000000000c02';
+  const msgDeleted = '00000000-0000-4000-8000-000000000c03';
+  const msgRoomB = '00000000-0000-4000-8000-000000000c04';
+
+  const tasksTable: Record<string, { id: string; room_id: string; source_message_id: string | null }> = {
+    [taskItemId]: { id: taskItemId, room_id: roomA, source_message_id: msg1 },
+    [emptyTaskId]: { id: emptyTaskId, room_id: roomA, source_message_id: null },
+    [deletedOnlyTaskId]: { id: deletedOnlyTaskId, room_id: roomA, source_message_id: msgDeleted },
+    [roomBTaskId]: { id: roomBTaskId, room_id: roomB, source_message_id: msgRoomB },
+  };
+  const decisionsTable: Record<string, { id: string; room_id: string }> = {
+    [decisionItemId]: { id: decisionItemId, room_id: roomA },
+  };
+  const notesTable: Record<string, { id: string; room_id: string; source_message_id: string | null }> = {
+    [noteItemId]: { id: noteItemId, room_id: roomA, source_message_id: msg1 },
+  };
+  const provenanceRows: Array<{ workspace_item_id: string; item_type: string; message_id: string; created_at: string }> = [
+    { workspace_item_id: taskItemId, item_type: 'task', message_id: msg2, created_at: '2026-01-01T10:02:00Z' },
+    { workspace_item_id: taskItemId, item_type: 'task', message_id: msg1, created_at: '2026-01-01T10:00:00Z' },
+    { workspace_item_id: decisionItemId, item_type: 'decision', message_id: msg1, created_at: '2026-01-01T10:00:00Z' },
+    // Cross-room message leaked into provenance link must never be returned
+    { workspace_item_id: decisionItemId, item_type: 'decision', message_id: msgRoomB, created_at: '2026-01-01T10:01:00Z' },
+    { workspace_item_id: noteItemId, item_type: 'note', message_id: msg2, created_at: '2026-01-01T10:02:00Z' },
+  ];
+  const longText = 'A'.repeat(280);
+  const messagesTable: Record<string, { id: string; room_id: string; sender_id: string; sender_name: string; text: string; created_at: string }> = {
+    [msg1]: { id: msg1, room_id: roomA, sender_id: userMember, sender_name: 'Alice', text: 'First evidence message', created_at: '2026-01-01T10:00:00Z' },
+    [msg2]: { id: msg2, room_id: roomA, sender_id: userMember, sender_name: 'Bob', text: longText, created_at: '2026-01-01T10:02:00Z' },
+    [msgRoomB]: { id: msgRoomB, room_id: roomB, sender_id: userOutsider, sender_name: 'SecretUser', text: 'CONFIDENTIAL_ROOM_B_SECRET', created_at: '2026-01-01T10:01:00Z' },
+  };
+
+  const mockDb = {
+    async query(sql: string, params: any[] = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.includes('FROM room_members') && normalized.includes('WHERE room_id = $1 AND user_id = $2')) {
+        const [rId, uId] = params;
+        if (rId === roomA && uId === userMember) return { rows: [{ role: 'member' }] };
+        return { rows: [] };
+      }
+      if (normalized.startsWith('SELECT id, source_message_id FROM tasks')) {
+        const row = tasksTable[params[0]];
+        return { rows: row && row.room_id === params[1] ? [row] : [] };
+      }
+      if (normalized.startsWith('SELECT id, source_message_id FROM notes')) {
+        const row = notesTable[params[0]];
+        return { rows: row && row.room_id === params[1] ? [row] : [] };
+      }
+      if (normalized.startsWith('SELECT id FROM decisions')) {
+        const row = decisionsTable[params[0]];
+        return { rows: row && row.room_id === params[1] ? [row] : [] };
+      }
+      if (normalized.includes('FROM workspace_item_sources')) {
+        const [itemId, itemType, limit] = params;
+        const rows = provenanceRows
+          .filter(r => r.workspace_item_id === itemId && r.item_type === itemType)
+          .slice(0, limit);
+        return { rows };
+      }
+      if (normalized.includes('FROM messages') && normalized.includes('WHERE id = ANY($1::uuid[]) AND room_id = $2')) {
+        const [ids, rId, limit] = params;
+        const rows = (ids as string[])
+          .map(id => messagesTable[id])
+          .filter((m): m is NonNullable<typeof m> => Boolean(m && m.room_id === rId))
+          .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
+          .slice(0, limit);
+        return { rows };
+      }
+      throw new Error(`Unexpected SQL in source evidence test: ${normalized}`);
+    },
+  };
+
+  // 1. Multiple sources for a task (ordered chronologically, deduplicated, truncated preview)
+  const taskSources = await SourceEvidenceService.getItemSources('task', taskItemId, roomA, mockDb);
+  assert.equal(taskSources.sources.length, 2);
+  assert.equal(taskSources.unavailableCount, 0);
+  assert.equal(taskSources.sources[0].id, msg1);
+  assert.equal(taskSources.sources[0].sender_name, 'Alice');
+  assert.equal(taskSources.sources[0].preview, 'First evidence message');
+  assert.equal(taskSources.sources[0].truncated, false);
+  assert.equal(taskSources.sources[1].id, msg2);
+  assert.equal(taskSources.sources[1].truncated, true);
+  assert.ok(taskSources.sources[1].preview.length <= 240);
+
+  // 2. Decision with one same-room source and one cross-room source: cross-room message is excluded without leaking content
+  const decisionSources = await SourceEvidenceService.getItemSources('decision', decisionItemId, roomA, mockDb);
+  assert.equal(decisionSources.sources.length, 1);
+  assert.equal(decisionSources.sources[0].id, msg1);
+  assert.equal(decisionSources.unavailableCount, 1);
+  assert.equal(JSON.stringify(decisionSources).includes('CONFIDENTIAL_ROOM_B_SECRET'), false);
+  assert.equal(JSON.stringify(decisionSources).includes('SecretUser'), false);
+
+  // 3. Note combining workspace_item_sources + source_message_id
+  const noteSources = await SourceEvidenceService.getItemSources('note', noteItemId, roomA, mockDb);
+  assert.equal(noteSources.sources.length, 2);
+  assert.deepEqual(noteSources.sources.map(s => s.id), [msg1, msg2]);
+
+  // 4. Item with no sources
+  const emptySources = await SourceEvidenceService.getItemSources('task', emptyTaskId, roomA, mockDb);
+  assert.deepEqual(emptySources.sources, []);
+  assert.equal(emptySources.unavailableCount, 0);
+
+  // 5. Deleted source message
+  const deletedSources = await SourceEvidenceService.getItemSources('task', deletedOnlyTaskId, roomA, mockDb);
+  assert.deepEqual(deletedSources.sources, []);
+  assert.equal(deletedSources.unavailableCount, 1);
+
+  // 6. Cross-room item rejected
+  await assert.rejects(
+    () => SourceEvidenceService.getItemSources('task', roomBTaskId, roomA, mockDb),
+    /Workspace item not found/
+  );
+
+  // 7. Socket handler enforces membership, rejects invalid IDs, and keeps message content out of logs
+  let connectionHandler: ((socket: any) => void) | null = null;
+  const mockIo = {
+    use() {},
+    on(event: string, cb: any) { if (event === 'connection') connectionHandler = cb; },
+    to() { return { emit() {} }; },
+  } as any;
+  setupSocket(mockIo, { db: mockDb });
+
+  const makeSocket = (userId: string, joinedRooms: string[]) => {
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const sock = {
+      id: `sock-${userId}`,
+      user: { id: userId },
+      rooms: new Set([`sock-${userId}`, ...joinedRooms]),
+      on(event: string, cb: any) { handlers.set(event, cb); },
+      emit() {},
+      join: async () => {},
+      leave: () => {},
+      to() { return { emit() {} }; },
+    };
+    connectionHandler!(sock);
+    return handlers;
+  };
+
+  const memberHandlers = makeSocket(userMember, [roomA]);
+  const outsiderHandlers = makeSocket(userOutsider, [roomA]);
+
+  const origConsoleError = console.error;
+  const loggedLines: string[] = [];
+  console.error = (...args: any[]) => { loggedLines.push(args.map(String).join(' ')); };
+  try {
+    let invalidAck: any;
+    await memberHandlers.get('get_item_sources')!({ roomId: roomA, itemType: 'task', itemId: 'not-a-uuid' }, (res: any) => { invalidAck = res; });
+    assert.equal(invalidAck.success, false);
+    assert.equal(invalidAck.error, 'Invalid itemId');
+
+    let invalidTypeAck: any;
+    await memberHandlers.get('get_item_sources')!({ roomId: roomA, itemType: 'bad', itemId: taskItemId }, (res: any) => { invalidTypeAck = res; });
+    assert.equal(invalidTypeAck.success, false);
+    assert.equal(invalidTypeAck.error, 'Invalid itemType');
+
+    let outsiderAck: any;
+    await outsiderHandlers.get('get_item_sources')!({ roomId: roomA, itemType: 'task', itemId: taskItemId }, (res: any) => { outsiderAck = res; });
+    assert.equal(outsiderAck.success, false);
+    assert.equal(outsiderAck.error, 'Unauthorized room access');
+
+    let crossRoomAck: any;
+    await memberHandlers.get('get_item_sources')!({ roomId: roomA, itemType: 'task', itemId: roomBTaskId }, (res: any) => { crossRoomAck = res; });
+    assert.equal(crossRoomAck.success, false);
+    assert.equal(crossRoomAck.error, 'Workspace item not found');
+
+    let memberAck: any;
+    await memberHandlers.get('get_item_sources')!({ roomId: roomA, itemType: 'task', itemId: taskItemId }, (res: any) => { memberAck = res; });
+    assert.equal(memberAck.success, true);
+    assert.equal(memberAck.sources.length, 2);
+
+    const joinedLogs = loggedLines.join('\n');
+    assert.equal(joinedLogs.includes('First evidence message'), false);
+    assert.equal(joinedLogs.includes('CONFIDENTIAL_ROOM_B_SECRET'), false);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+test('sourceEvidenceActions handles loading, success, error acknowledgement, and missing acknowledgement timeout', async () => {
+  const states: any[] = [];
+  const socketListeners = new Map<string, Set<(...args: any[]) => void>>();
+
+  const mockSocket = {
+    on(event: string, cb: (...args: any[]) => void) {
+      if (!socketListeners.has(event)) socketListeners.set(event, new Set());
+      socketListeners.get(event)!.add(cb);
+    },
+    off(event: string, cb: (...args: any[]) => void) {
+      socketListeners.get(event)?.delete(cb);
+    },
+    emit(event: string, payload: any, ack?: (res: any) => void) {
+      if (event === 'get_item_sources' && payload.itemId === 'ok-id') {
+        ack?.({ success: true, sources: [{ id: 'm1', sender_name: 'Alice', created_at: '2026-01-01T00:00:00Z', preview: 'Hello' }], unavailableCount: 0 });
+      } else if (event === 'get_item_sources' && payload.itemId === 'err-id') {
+        ack?.({ success: false, error: 'Workspace item not found' });
+      }
+      // 'timeout-id' intentionally omits ack
+    },
+  };
+
+  // 1. Success load
+  loadItemSources({
+    socket: mockSocket,
+    roomId: roomA,
+    itemType: 'task',
+    itemId: 'ok-id',
+    setState: (s: any) => states.push(s),
+    timeoutMs: 50,
+  });
+  assert.equal(states[0].loading, true);
+  assert.equal(states[1].loading, false);
+  assert.equal(states[1].loaded, true);
+  assert.equal(states[1].sources.length, 1);
+
+  // 2. Error ack
+  states.length = 0;
+  loadItemSources({
+    socket: mockSocket,
+    roomId: roomA,
+    itemType: 'decision',
+    itemId: 'err-id',
+    setState: (s: any) => states.push(s),
+    timeoutMs: 50,
+  });
+  assert.equal(states[0].loading, true);
+  assert.equal(states[1].loading, false);
+  assert.equal(states[1].error, 'Workspace item not found');
+  assert.equal(states[1].loaded, false);
+
+  // 3. Missing ack timeout
+  states.length = 0;
+  loadItemSources({
+    socket: mockSocket,
+    roomId: roomA,
+    itemType: 'note',
+    itemId: 'timeout-id',
+    setState: (s: any) => states.push(s),
+    timeoutMs: 15,
+  });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(states[0].loading, true);
+  assert.equal(states[states.length - 1].loading, false);
+  assert.match(states[states.length - 1].error, /timed out/i);
 });

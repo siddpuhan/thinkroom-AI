@@ -11,6 +11,7 @@ import { NotesService } from "../services/notes/NotesService.js";
 import { SummaryBuilder } from "../services/summary/SummaryBuilder.js";
 import { MemoryService } from "../services/memory/MemoryService.js";
 import { DecisionService } from "../services/decisions/DecisionService.js";
+import { SourceEvidenceService } from "../services/provenance/SourceEvidenceService.js";
 import { logger } from "../utils/logger.js";
 import { RoomAuthorizationService, Queryable } from "../services/auth/roomAuthorization.service.js";
 
@@ -548,6 +549,40 @@ export const setupSocket = (io: Server, deps?: SocketSetupDeps) => {
     });
 
     // ─── Summaries Socket Events ─────────────────────────────
+    socket.on("get_item_sources", async ({ roomId, itemType, itemId } = {}, callback) => {
+      try {
+        const db = resolveDB();
+        const authorizedRoomId = await RoomAuthorizationService.requireAuthorizedSocketRoom(
+          socket as any,
+          roomId,
+          db
+        );
+        const result = await SourceEvidenceService.getItemSources(
+          itemType,
+          itemId,
+          authorizedRoomId,
+          db
+        );
+        if (typeof callback === "function") {
+          callback({ success: true, ...result });
+        }
+      } catch (err: any) {
+        const knownErrors = [
+          "Unauthorized room access",
+          "Invalid itemType",
+          "Invalid itemId",
+          "Workspace item not found",
+        ];
+        const safeError = knownErrors.includes(err?.message)
+          ? err.message
+          : "Failed to load source evidence";
+        console.error(`[SOCKET] ❌ get_item_sources error:`, safeError);
+        if (typeof callback === "function") {
+          callback({ success: false, error: safeError });
+        }
+      }
+    });
+
     socket.on("request_summary", async ({ roomId, summaryType, requestorName } = {}) => {
       let authorizedRoomId: string | null = null;
       try {

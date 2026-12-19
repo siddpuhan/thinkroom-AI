@@ -2,6 +2,7 @@
 import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useTaskStore } from '../../store/taskStore';
+import { SourceEvidencePanel } from './SourceEvidencePanel';
 import './NotesSection.css';
 
 const NOTE_META = {
@@ -118,6 +119,14 @@ const NoteCard = memo(({ note, socket, roomId, viewMode }) => {
           </>
         )}
       </div>
+
+      <SourceEvidencePanel
+        itemType="note"
+        itemId={note.id}
+        socket={socket}
+        roomId={roomId}
+        buttonClassName="ai-note-btn"
+      />
     </motion.article>
   );
 });
