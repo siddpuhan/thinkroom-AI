@@ -17,7 +17,7 @@ import { submitTaskStatusUpdate, submitTaskDetailsUpdate } from '../src/store/ta
 import { SourceEvidenceService } from './services/provenance/SourceEvidenceService.js';
 // @ts-ignore pure JS helper shared with frontend workspace
 import { loadItemSources } from '../src/store/sourceEvidenceActions.js';
-import { ExtractionReviewService } from './services/ai/ExtractionReviewService.js';
+import { ExtractionReviewService, mapEventTypeToCategory } from './services/ai/ExtractionReviewService.js';
 import { ExtractionEventService } from './services/ai/ExtractionEventService.js';
 // @ts-ignore pure JS helper shared with frontend workspace
 import { loadReviewItems, submitDismissReviewItem } from '../src/store/reviewActions.js';
@@ -1811,7 +1811,7 @@ test('ExtractionReviewService and socket review handlers enforce safe projection
     {
       id: ev1,
       room_id: roomA,
-      event_type: 'task_create',
+      event_type: 'create_task',
       proposed_target_id: null,
       evidence_message_ids: [evidenceMsg],
       confidence: 0.42,
@@ -1825,7 +1825,7 @@ test('ExtractionReviewService and socket review handlers enforce safe projection
     {
       id: ev2,
       room_id: roomA,
-      event_type: 'decision_create',
+      event_type: 'create_decision',
       proposed_target_id: null,
       evidence_message_ids: [evidenceMsg],
       confidence: 0.85,
@@ -1853,7 +1853,7 @@ test('ExtractionReviewService and socket review handlers enforce safe projection
     {
       id: evAccepted,
       room_id: roomA,
-      event_type: 'task_create',
+      event_type: 'create_task',
       proposed_target_id: null,
       evidence_message_ids: [evidenceMsg],
       confidence: 0.95,
@@ -1951,6 +1951,16 @@ test('ExtractionReviewService and socket review handlers enforce safe projection
   assert.equal(page1.items[0].id, ev1);
   assert.equal(page1.items[0].category, 'Task');
   assert.equal(page1.items[0].reasonLabel, 'Low confidence extraction requires review');
+  assert.equal(page1.items[1].id, ev2);
+  assert.equal(page1.items[1].category, 'Decision');
+  assert.equal(mapEventTypeToCategory('update_task'), 'Task');
+  assert.equal(mapEventTypeToCategory('change_task_status'), 'Task');
+  assert.equal(mapEventTypeToCategory('update_decision'), 'Decision');
+  assert.equal(mapEventTypeToCategory('supersede_decision'), 'Decision');
+  assert.equal(mapEventTypeToCategory('create_note'), 'Note');
+  assert.equal(mapEventTypeToCategory('upsert_document'), 'Document');
+  assert.equal(mapEventTypeToCategory('abstain'), 'Extraction');
+  assert.equal(mapEventTypeToCategory('provider_refusal'), 'Provider');
   assert.equal(JSON.stringify(page1).includes('SECRET_PROMPT_DO_NOT_EXPOSE'), false);
   assert.equal(JSON.stringify(page1).includes('RAW_DECISION_PAYLOAD'), false);
   assert.equal(JSON.stringify(page1).includes('ROOM_B_SECRET'), false);
@@ -1988,7 +1998,7 @@ test('ExtractionReviewService and socket review handlers enforce safe projection
     roomA,
     {
       schema_version: '2.0',
-      event_type: 'task_create',
+      event_type: 'create_task',
       confidence: 0.9,
       evidence_message_ids: [evidenceMsg],
       payload: { title: 'Recovered task' },
@@ -2045,6 +2055,23 @@ test('ExtractionReviewService and socket review handlers enforce safe projection
   assert.equal(memberDismissAck.success, true);
   assert.equal(memberDismissAck.reviewItemId, ev2);
   assert.equal(emitted.some(e => e.event === 'review_item_dismissed' && e.data.reviewItemId === ev2), true);
+
+  // 5. Cross-room dismissal via service is also rejected
+  await assert.rejects(
+    () => ExtractionReviewService.dismissReviewItem(roomA, evRoomB, userMember, mockDb),
+    /Review item not found/
+  );
+
+  // 6. Verify 0010 migration and runtime db.ts share composite cross-room FK and backend-only write RLS
+  const migrationSql = fs.readFileSync(new URL('../supabase/migrations/0010_extraction_review_dismissals.sql', import.meta.url), 'utf8');
+  const dbInitTs = fs.readFileSync(new URL('./config/db.ts', import.meta.url), 'utf8');
+  for (const sourceText of [migrationSql, dbInitTs]) {
+    assert.match(sourceText, /idx_ai_extraction_events_room_id/);
+    assert.match(sourceText, /FOREIGN KEY\s*\(\s*room_id\s*,\s*extraction_event_id\s*\)\s*REFERENCES\s+public\.ai_extraction_events\s*\(\s*room_id\s*,\s*id\s*\)/i);
+    assert.match(sourceText, /REVOKE INSERT, UPDATE, DELETE ON TABLE public\.ai_extraction_review_dismissals FROM authenticated/i);
+    assert.match(sourceText, /ai_extraction_review_dismissals_select_member/);
+    assert.match(sourceText, /FOR SELECT TO authenticated/);
+  }
 });
 
 test('reviewActions handles loading, error acknowledgement, timeout, and dismissal pending guard', async () => {

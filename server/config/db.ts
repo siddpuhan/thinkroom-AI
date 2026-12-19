@@ -362,18 +362,47 @@ const connectDB = async () => {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_tasks_assigned_to_user ON public.tasks(assigned_to_user_id);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_decisions_room_state_updated ON public.decisions(room_id, state, updated_at DESC);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_extraction_events_room_disposition ON public.ai_extraction_events(room_id, disposition, created_at DESC);`);
+    await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_extraction_events_room_id ON public.ai_extraction_events(room_id, id);`);
     await client.query(`
       CREATE TABLE IF NOT EXISTS public.ai_extraction_review_dismissals (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         room_id TEXT NOT NULL,
-        extraction_event_id UUID NOT NULL REFERENCES public.ai_extraction_events(id) ON DELETE CASCADE,
+        extraction_event_id UUID NOT NULL,
         dismissed_by UUID REFERENCES public.users(id) ON DELETE SET NULL,
         dismissed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        UNIQUE (room_id, extraction_event_id)
+        UNIQUE (room_id, extraction_event_id),
+        CONSTRAINT ai_extraction_review_dismissals_room_event_fkey
+          FOREIGN KEY (room_id, extraction_event_id)
+          REFERENCES public.ai_extraction_events(room_id, id)
+          ON DELETE CASCADE
       );
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_extraction_review_dismissals_room ON public.ai_extraction_review_dismissals(room_id, dismissed_at DESC);`);
     await client.query(`ALTER TABLE public.ai_extraction_review_dismissals ENABLE ROW LEVEL SECURITY;`);
+    await client.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON TABLE public.ai_extraction_review_dismissals FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public.ai_extraction_review_dismissals FROM authenticated;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')
+           AND EXISTS (
+             SELECT 1 FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = 'public' AND p.proname = 'is_room_member'
+           ) THEN
+          DROP POLICY IF EXISTS "ai_extraction_review_dismissals_room_member" ON public.ai_extraction_review_dismissals;
+          DROP POLICY IF EXISTS "ai_extraction_review_dismissals_select_member" ON public.ai_extraction_review_dismissals;
+          CREATE POLICY "ai_extraction_review_dismissals_select_member"
+            ON public.ai_extraction_review_dismissals
+            FOR SELECT TO authenticated
+            USING (public.is_room_member(room_id));
+        END IF;
+      END $$;
+    `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_provider_attempt_budgets_updated ON public.ai_provider_attempt_budgets(updated_at DESC);`);
     await client.query(`
       CREATE TABLE IF NOT EXISTS public.rooms (

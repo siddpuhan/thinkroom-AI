@@ -27,19 +27,19 @@ const MAX_LIMIT = 25;
 export function mapEventTypeToCategory(eventType: unknown): ReviewCategory {
   if (typeof eventType !== "string") return "Other";
   switch (eventType) {
-    case "task_create":
-    case "task_update":
-    case "task_status_update":
-    case "task_reopen":
+    case "create_task":
+    case "update_task":
+    case "change_task_status":
       return "Task";
-    case "decision_create":
-    case "decision_supersede":
-    case "decision_update":
+    case "create_decision":
+    case "update_decision":
+    case "supersede_decision":
       return "Decision";
-    case "note_create":
+    case "create_note":
       return "Note";
-    case "document_upsert":
+    case "upsert_document":
       return "Document";
+    case "abstain":
     case "empty_extraction":
     case "unresolved_burst":
       return "Extraction";
