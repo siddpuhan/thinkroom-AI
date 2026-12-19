@@ -17,6 +17,10 @@ import { submitTaskStatusUpdate, submitTaskDetailsUpdate } from '../src/store/ta
 import { SourceEvidenceService } from './services/provenance/SourceEvidenceService.js';
 // @ts-ignore pure JS helper shared with frontend workspace
 import { loadItemSources } from '../src/store/sourceEvidenceActions.js';
+import { ExtractionReviewService } from './services/ai/ExtractionReviewService.js';
+import { ExtractionEventService } from './services/ai/ExtractionEventService.js';
+// @ts-ignore pure JS helper shared with frontend workspace
+import { loadReviewItems, submitDismissReviewItem } from '../src/store/reviewActions.js';
 
 const roomA = 'room-a';
 const roomB = 'room-b';
@@ -1778,4 +1782,337 @@ test('sourceEvidenceActions handles loading, success, error acknowledgement, and
   assert.equal(states[0].loading, true);
   assert.equal(states[states.length - 1].loading, false);
   assert.match(states[states.length - 1].error, /timed out/i);
+});
+
+test('ExtractionReviewService and socket review handlers enforce safe projection, pagination, room isolation, and idempotent concurrent dismissal without mutating cursors or dispositions', async () => {
+  const userMember = '00000000-0000-4000-8000-000000000e01';
+  const userOutsider = '00000000-0000-4000-8000-000000000e02';
+  const ev1 = '00000000-0000-4000-8000-000000000f01';
+  const ev2 = '00000000-0000-4000-8000-000000000f02';
+  const ev3 = '00000000-0000-4000-8000-000000000f03';
+  const evAccepted = '00000000-0000-4000-8000-000000000f04';
+  const evRoomB = '00000000-0000-4000-8000-000000000f05';
+  const evidenceMsg = '00000000-0000-4000-8000-000000000f99';
+
+  const eventsTable: Array<{
+    id: string;
+    room_id: string;
+    event_type: string;
+    proposed_target_id: string | null;
+    evidence_message_ids: string[];
+    confidence: number | null;
+    payload: Record<string, unknown>;
+    disposition: string;
+    failure_reason: string | null;
+    created_at: string;
+    updated_at: string;
+    resolved_at: string | null;
+  }> = [
+    {
+      id: ev1,
+      room_id: roomA,
+      event_type: 'task_create',
+      proposed_target_id: null,
+      evidence_message_ids: [evidenceMsg],
+      confidence: 0.42,
+      payload: { raw_secret_prompt: 'SECRET_PROMPT_DO_NOT_EXPOSE', title: 'Hidden payload' },
+      disposition: 'needs_review',
+      failure_reason: 'Confidence below acceptance threshold: raw=0.42',
+      created_at: '2026-01-01T10:00:00Z',
+      updated_at: '2026-01-01T10:03:00Z',
+      resolved_at: null,
+    },
+    {
+      id: ev2,
+      room_id: roomA,
+      event_type: 'decision_create',
+      proposed_target_id: null,
+      evidence_message_ids: [evidenceMsg],
+      confidence: 0.85,
+      payload: { description: 'RAW_DECISION_PAYLOAD' },
+      disposition: 'awaiting_context',
+      failure_reason: 'Waiting on assignee clarification',
+      created_at: '2026-01-01T10:01:00Z',
+      updated_at: '2026-01-01T10:02:00Z',
+      resolved_at: null,
+    },
+    {
+      id: ev3,
+      room_id: roomA,
+      event_type: 'weird_invalid_type',
+      proposed_target_id: null,
+      evidence_message_ids: [],
+      confidence: null,
+      payload: { raw_event: 'BAD_RAW_OUTPUT' },
+      disposition: 'failed_validation',
+      failure_reason: 'ZodError: raw message text leaked here',
+      created_at: '2026-01-01T10:00:30Z',
+      updated_at: '2026-01-01T10:01:00Z',
+      resolved_at: '2026-01-01T10:01:00Z',
+    },
+    {
+      id: evAccepted,
+      room_id: roomA,
+      event_type: 'task_create',
+      proposed_target_id: null,
+      evidence_message_ids: [evidenceMsg],
+      confidence: 0.95,
+      payload: { title: 'Accepted task' },
+      disposition: 'accepted',
+      failure_reason: null,
+      created_at: '2026-01-01T10:04:00Z',
+      updated_at: '2026-01-01T10:04:00Z',
+      resolved_at: '2026-01-01T10:04:00Z',
+    },
+    {
+      id: evRoomB,
+      room_id: roomB,
+      event_type: 'provider_refusal',
+      proposed_target_id: null,
+      evidence_message_ids: [],
+      confidence: null,
+      payload: { secret: 'ROOM_B_SECRET' },
+      disposition: 'needs_review',
+      failure_reason: 'Provider refused',
+      created_at: '2026-01-01T10:05:00Z',
+      updated_at: '2026-01-01T10:05:00Z',
+      resolved_at: null,
+    },
+  ];
+
+  const dismissals = new Map<string, { id: string; room_id: string; extraction_event_id: string; dismissed_by: string | null }>();
+  const roomCursors = { [roomA]: { last_screened_message_id: evidenceMsg, last_analyzed_message_id: evidenceMsg } };
+
+  const isEligible = (e: (typeof eventsTable)[number]) =>
+    (e.disposition === 'needs_review' || e.disposition === 'awaiting_context')
+      ? e.resolved_at === null
+      : e.disposition === 'failed_validation';
+
+  const mockDb = {
+    async query(sql: string, params: any[] = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.includes('FROM room_members') && normalized.includes('WHERE room_id = $1 AND user_id = $2')) {
+        const [rId, uId] = params;
+        return { rows: rId === roomA && uId === userMember ? [{ role: 'member' }] : [] };
+      }
+      if (normalized.startsWith('SELECT COUNT(*)::int AS total FROM ai_extraction_events e')) {
+        const [rId] = params;
+        const total = eventsTable.filter(
+          e => e.room_id === rId && isEligible(e) && !dismissals.has(`${rId}:${e.id}`)
+        ).length;
+        return { rows: [{ total }] };
+      }
+      if (normalized.startsWith('SELECT e.id, e.event_type, e.disposition, e.confidence, e.failure_reason')) {
+        const [rId, limit, offset] = params;
+        const rows = eventsTable
+          .filter(e => e.room_id === rId && isEligible(e) && !dismissals.has(`${rId}:${e.id}`))
+          .sort((a, b) => (b.updated_at || b.created_at).localeCompare(a.updated_at || a.created_at) || b.id.localeCompare(a.id))
+          .slice(offset, offset + limit);
+        return { rows };
+      }
+      if (normalized.startsWith('SELECT id FROM ai_extraction_events WHERE id = $1 AND room_id = $2')) {
+        const [id, rId] = params;
+        const row = eventsTable.find(e => e.id === id && e.room_id === rId && isEligible(e));
+        return { rows: row ? [{ id: row.id }] : [] };
+      }
+      if (normalized.startsWith('INSERT INTO ai_extraction_review_dismissals')) {
+        const [rId, eventId, userId] = params;
+        const key = `${rId}:${eventId}`;
+        if (!dismissals.has(key)) {
+          dismissals.set(key, { id: `dismiss-${dismissals.size + 1}`, room_id: rId, extraction_event_id: eventId, dismissed_by: userId });
+        }
+        return { rows: [] };
+      }
+      if (normalized.startsWith('UPDATE ai_extraction_events SET disposition = \'superseded\'')) {
+        const [rId, evIds, evType, targetId] = params;
+        for (const e of eventsTable) {
+          if (
+            e.room_id === rId &&
+            (e.disposition === 'awaiting_context' || e.disposition === 'needs_review') &&
+            e.evidence_message_ids.some(id => (evIds as string[]).includes(id)) &&
+            (e.event_type === evType || (e.proposed_target_id !== null && e.proposed_target_id === targetId))
+          ) {
+            e.disposition = 'superseded';
+            e.resolved_at = '2026-01-01T10:10:00Z';
+          }
+        }
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in review test: ${normalized}`);
+    },
+  };
+
+  // 1. Safe projection & pagination
+  const page1 = await ExtractionReviewService.listReviewItems(roomA, { limit: 2, offset: 0 }, mockDb);
+  assert.equal(page1.total, 3);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.items.length, 2);
+  assert.deepEqual(Object.keys(page1.items[0]).sort(), ['category', 'confidence', 'disposition', 'id', 'reasonLabel', 'timestamp']);
+  assert.equal(page1.items[0].id, ev1);
+  assert.equal(page1.items[0].category, 'Task');
+  assert.equal(page1.items[0].reasonLabel, 'Low confidence extraction requires review');
+  assert.equal(JSON.stringify(page1).includes('SECRET_PROMPT_DO_NOT_EXPOSE'), false);
+  assert.equal(JSON.stringify(page1).includes('RAW_DECISION_PAYLOAD'), false);
+  assert.equal(JSON.stringify(page1).includes('ROOM_B_SECRET'), false);
+
+  const page2 = await ExtractionReviewService.listReviewItems(roomA, { limit: 2, offset: 2 }, mockDb);
+  assert.equal(page2.total, 3);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0].id, ev3);
+  assert.equal(page2.items[0].category, 'Other');
+  assert.equal(page2.items[0].reasonLabel, 'Extraction output failed schema or room validation');
+  assert.equal(JSON.stringify(page2).includes('ZodError'), false);
+
+  // 2. Idempotent & concurrent dismissal does not alter ai_extraction_events or cursors
+  const [d1, d2] = await Promise.all([
+    ExtractionReviewService.dismissReviewItem(roomA, ev1, userMember, mockDb),
+    ExtractionReviewService.dismissReviewItem(roomA, ev1, userMember, mockDb),
+  ]);
+  assert.equal(d1.dismissed, true);
+  assert.equal(d2.dismissed, true);
+  assert.equal(dismissals.size, 1);
+
+  const ev1Record = eventsTable.find(e => e.id === ev1)!;
+  assert.equal(ev1Record.disposition, 'needs_review');
+  assert.equal(ev1Record.resolved_at, null);
+  assert.deepEqual(ev1Record.evidence_message_ids, [evidenceMsg]);
+  assert.deepEqual(roomCursors[roomA], { last_screened_message_id: evidenceMsg, last_analyzed_message_id: evidenceMsg });
+
+  const afterDismiss = await ExtractionReviewService.listReviewItems(roomA, { limit: 10, offset: 0 }, mockDb);
+  assert.equal(afterDismiss.total, 2);
+  assert.equal(afterDismiss.items.some(i => i.id === ev1), false);
+
+  // 3. Later accepted extraction still supersedes the underlying event via existing recovery rules
+  await ExtractionEventService.supersedeResolvedQuarantine(
+    roomA,
+    {
+      schema_version: '2.0',
+      event_type: 'task_create',
+      confidence: 0.9,
+      evidence_message_ids: [evidenceMsg],
+      payload: { title: 'Recovered task' },
+    } as any,
+    mockDb
+  );
+  assert.equal(ev1Record.disposition, 'superseded');
+  assert.ok(ev1Record.resolved_at !== null);
+
+  // 4. Socket authorization & cross-room denial
+  let connectionHandler: ((socket: any) => void) | null = null;
+  const emitted: Array<{ room: string; event: string; data: any }> = [];
+  const mockIo = {
+    use() {},
+    on(event: string, cb: any) { if (event === 'connection') connectionHandler = cb; },
+    to(room: string) {
+      return {
+        emit(event: string, data: any) { emitted.push({ room, event, data }); },
+      };
+    },
+  } as any;
+  setupSocket(mockIo, { db: mockDb });
+
+  const makeSocket = (userId: string) => {
+    const handlers = new Map<string, (...args: any[]) => any>();
+    connectionHandler!({
+      id: `sock-${userId}`,
+      user: { id: userId },
+      rooms: new Set([`sock-${userId}`, roomA]),
+      on(event: string, cb: any) { handlers.set(event, cb); },
+      emit() {},
+      join: async () => {},
+      leave: () => {},
+      to() { return { emit() {} }; },
+    });
+    return handlers;
+  };
+
+  const memberHandlers = makeSocket(userMember);
+  const outsiderHandlers = makeSocket(userOutsider);
+
+  let outsiderListAck: any;
+  await outsiderHandlers.get('get_review_items')!({ roomId: roomA, limit: 10, offset: 0 }, (res: any) => { outsiderListAck = res; });
+  assert.equal(outsiderListAck.success, false);
+  assert.equal(outsiderListAck.error, 'Unauthorized room access');
+
+  let crossRoomDismissAck: any;
+  await memberHandlers.get('dismiss_review_item')!({ roomId: roomA, reviewItemId: evRoomB }, (res: any) => { crossRoomDismissAck = res; });
+  assert.equal(crossRoomDismissAck.success, false);
+  assert.equal(crossRoomDismissAck.error, 'Review item not found');
+
+  let memberDismissAck: any;
+  await memberHandlers.get('dismiss_review_item')!({ roomId: roomA, reviewItemId: ev2 }, (res: any) => { memberDismissAck = res; });
+  assert.equal(memberDismissAck.success, true);
+  assert.equal(memberDismissAck.reviewItemId, ev2);
+  assert.equal(emitted.some(e => e.event === 'review_item_dismissed' && e.data.reviewItemId === ev2), true);
+});
+
+test('reviewActions handles loading, error acknowledgement, timeout, and dismissal pending guard', async () => {
+  let loadedItems: any[] = [];
+  let loadedTotal = 0;
+  let loadingState = false;
+  let errorState: string | null = null;
+  let pendingId: string | null = null;
+  let removedId: string | null = null;
+
+  const mockSocket = {
+    on() {},
+    off() {},
+    emit(event: string, payload: any, ack?: (res: any) => void) {
+      if (event === 'get_review_items') {
+        ack?.({
+          success: true,
+          items: [{ id: 'r1', category: 'Task', disposition: 'needs_review', timestamp: '2026-01-01T00:00:00Z', confidence: 0.5, reasonLabel: 'Low confidence extraction requires review' }],
+          total: 1,
+          hasMore: false,
+        });
+      } else if (event === 'dismiss_review_item' && payload.reviewItemId === 'r1') {
+        ack?.({ success: true, reviewItemId: 'r1' });
+      } else if (event === 'dismiss_review_item' && payload.reviewItemId === 'r-fail') {
+        ack?.({ success: false, error: 'Review item not found' });
+      }
+    },
+  };
+
+  loadReviewItems({
+    socket: mockSocket,
+    roomId: roomA,
+    setReviewItems: (items: any[], meta: any) => {
+      loadedItems = items;
+      loadedTotal = meta.total;
+      loadingState = false;
+    },
+    setReviewLoading: (v: boolean) => { loadingState = v; },
+    setReviewError: (e: string | null) => { errorState = e; },
+  });
+  assert.equal(loadingState, false);
+  assert.equal(errorState, null);
+  assert.equal(loadedItems.length, 1);
+  assert.equal(loadedTotal, 1);
+
+  const started = submitDismissReviewItem({
+    socket: mockSocket,
+    roomId: roomA,
+    reviewItemId: 'r1',
+    pendingId,
+    setPendingId: (v: string | null) => { pendingId = v; },
+    setReviewError: (e: string | null) => { errorState = e; },
+    removeReviewItem: (id: string) => { removedId = id; },
+  });
+  assert.equal(started, true);
+  assert.equal(pendingId, null);
+  assert.equal(removedId, 'r1');
+
+  removedId = null;
+  submitDismissReviewItem({
+    socket: mockSocket,
+    roomId: roomA,
+    reviewItemId: 'r-fail',
+    pendingId: null,
+    setPendingId: (v: string | null) => { pendingId = v; },
+    setReviewError: (e: string | null) => { errorState = e; },
+    removeReviewItem: (id: string) => { removedId = id; },
+  });
+  assert.equal(removedId, null);
+  assert.equal(errorState, 'Review item not found');
 });

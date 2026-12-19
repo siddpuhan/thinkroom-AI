@@ -11,6 +11,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useTaskStore } from '../../store/taskStore';
 import { handleGetDecisionsResponse, submitDecisionStateUpdate } from '../../store/decisionActions';
 import { submitTaskStatusUpdate, submitTaskDetailsUpdate } from '../../store/taskActions';
+import { loadReviewItems, submitDismissReviewItem } from '../../store/reviewActions';
 import { useSupabase } from '../SupabaseProvider';
 import { API_BASE_URL } from '../../apiConfig';
 import { NotesSection } from './NotesSection';
@@ -1222,6 +1223,164 @@ const AIDecisionSection = memo(({ socket, roomId }) => {
 });
 AIDecisionSection.displayName = 'AIDecisionSection';
 
+const REVIEW_DISPOSITION_META = {
+  needs_review: { label: 'Needs Review', color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.14)' },
+  awaiting_context: { label: 'Awaiting Context', color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.14)' },
+  failed_validation: { label: 'Validation Failed', color: '#f87171', bg: 'rgba(248, 113, 113, 0.14)' },
+};
+
+const AIReviewSection = memo(({ socket, roomId }) => {
+  const reviewItems = useTaskStore(state => state.reviewItems);
+  const reviewTotal = useTaskStore(state => state.reviewTotal);
+  const reviewHasMore = useTaskStore(state => state.reviewHasMore);
+  const reviewLoading = useTaskStore(state => state.reviewLoading);
+  const reviewError = useTaskStore(state => state.reviewError);
+  const setReviewItems = useTaskStore(state => state.setReviewItems);
+  const setReviewLoading = useTaskStore(state => state.setReviewLoading);
+  const setReviewError = useTaskStore(state => state.setReviewError);
+  const removeReviewItem = useTaskStore(state => state.removeReviewItem);
+  const [pendingId, setPendingId] = useState(null);
+
+  const handleReload = useCallback(() => {
+    loadReviewItems({
+      socket,
+      roomId,
+      limit: 10,
+      offset: 0,
+      append: false,
+      setReviewItems,
+      setReviewLoading,
+      setReviewError,
+    });
+  }, [socket, roomId, setReviewItems, setReviewLoading, setReviewError]);
+
+  const handleLoadMore = useCallback(() => {
+    if (reviewLoading || !reviewHasMore) return;
+    loadReviewItems({
+      socket,
+      roomId,
+      limit: 10,
+      offset: reviewItems.length,
+      append: true,
+      setReviewItems,
+      setReviewLoading,
+      setReviewError,
+    });
+  }, [socket, roomId, reviewLoading, reviewHasMore, reviewItems.length, setReviewItems, setReviewLoading, setReviewError]);
+
+  const handleDismiss = useCallback((reviewItemId) => {
+    submitDismissReviewItem({
+      socket,
+      roomId,
+      reviewItemId,
+      pendingId,
+      setPendingId,
+      setReviewError,
+      removeReviewItem,
+    });
+  }, [socket, roomId, pendingId, setReviewError, removeReviewItem]);
+
+  if (reviewLoading && reviewItems.length === 0) {
+    return (
+      <div className="ai-section-loading-inline">
+        <span className="ai-inline-spinner" />
+        <span>Loading review items...</span>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {reviewError && (
+        <div
+          role="alert"
+          style={{
+            marginBottom: '12px',
+            padding: '8px 10px',
+            borderRadius: '8px',
+            background: 'rgba(248, 113, 113, 0.14)',
+            border: '1px solid rgba(248, 113, 113, 0.35)',
+            color: '#fca5a5',
+            fontSize: '0.78rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+          }}
+        >
+          <span>{reviewError}</span>
+          <button type="button" className="ai-task-action-btn" onClick={handleReload}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {reviewItems.length === 0 && !reviewError ? (
+        <div className="ai-panel-empty">
+          <div className="ai-panel-empty-icon">✅</div>
+          <p>No extraction items needing review in this room.</p>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          {reviewItems.map((item) => {
+            const meta = REVIEW_DISPOSITION_META[item.disposition] || REVIEW_DISPOSITION_META.needs_review;
+            const timeLabel = formatDecisionDate(item.timestamp);
+            const isPending = pendingId === item.id;
+            return (
+              <div key={item.id} className="ai-task-card">
+                <div className="ai-task-card-top">
+                  <p className="ai-task-card-title">{item.category} extraction</p>
+                  <span
+                    className="ai-task-priority"
+                    style={{ color: meta.color, background: meta.bg, border: `1px solid ${meta.color}40` }}
+                  >
+                    {meta.label}
+                  </span>
+                </div>
+
+                <p className="ai-task-card-description">{item.reasonLabel}</p>
+
+                <div className="ai-task-card-meta">
+                  {timeLabel && <span className="ai-task-deadline">{timeLabel}</span>}
+                  {typeof item.confidence === 'number' && (
+                    <span className="ai-task-deadline">
+                      Confidence {Math.round(item.confidence * 100)}%
+                    </span>
+                  )}
+                </div>
+
+                <div className="ai-task-actions">
+                  <button
+                    type="button"
+                    className="ai-task-action-btn"
+                    disabled={Boolean(pendingId)}
+                    onClick={() => handleDismiss(item.id)}
+                  >
+                    {isPending ? 'Dismissing...' : 'Dismiss'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+
+          {reviewHasMore && (
+            <button
+              type="button"
+              className="ai-task-action-btn"
+              disabled={reviewLoading}
+              onClick={handleLoadMore}
+              style={{ alignSelf: 'center', marginTop: '4px' }}
+            >
+              {reviewLoading ? 'Loading...' : `Load more (${reviewItems.length} of ${reviewTotal})`}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+AIReviewSection.displayName = 'AIReviewSection';
+
 // ─────────────────────────────────────────────────────────────────────────
 // AITaskPanel — The slide-in workspace panel with Tabs
 // ─────────────────────────────────────────────────────────────────────────
@@ -1234,6 +1393,7 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
   const notes = useTaskStore(state => state.notes);
   const documents = useTaskStore(state => state.documents);
   const decisions = useTaskStore(state => state.decisions);
+  const reviewTotal = useTaskStore(state => state.reviewTotal);
   const tasksError = useTaskStore(state => state.tasksError);
   const isGeneratingTask = useTaskStore(state => state.isGeneratingTask);
   const inactivityTimer = useRef(null);
@@ -1308,6 +1468,9 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
         <button className={`ai-tab-btn ${activeTab === 'docs' ? 'active' : ''}`} onClick={() => setActiveTab('docs')}>
           📄 Documents
         </button>
+        <button className={`ai-tab-btn ${activeTab === 'review' ? 'active' : ''}`} onClick={() => setActiveTab('review')}>
+          🔍 Review{reviewTotal > 0 ? ` (${reviewTotal})` : ''}
+        </button>
       </div>
 
       {/* Stats bar */}
@@ -1346,6 +1509,13 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
           <div className="ai-stat-item" style={{ flex: 'none', width: '100%', background: 'transparent', border: 'none' }}>
             <span className="ai-stat-value" style={{ color: '#f8fafc' }}>📝 Notes</span>
             <span className="ai-stat-label" style={{ color: '#94a3b8' }}>{totalNotes} active note{totalNotes === 1 ? '' : 's'} captured from chat</span>
+          </div>
+        </div>
+      ) : activeTab === 'review' ? (
+        <div className="ai-panel-stats">
+          <div className="ai-stat-item" style={{ flex: 'none', width: '100%' }}>
+            <span className="ai-stat-value" style={{ color: '#fbbf24' }}>{reviewTotal}</span>
+            <span className="ai-stat-label">Items Needing Review</span>
           </div>
         </div>
       ) : (
@@ -1415,6 +1585,8 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
           <AIDecisionSection socket={socket} roomId={roomId} />
         ) : activeTab === 'notes' ? (
           <NotesSection socket={socket} roomId={roomId} />
+        ) : activeTab === 'review' ? (
+          <AIReviewSection socket={socket} roomId={roomId} />
         ) : (
           <AIDocumentSection type="all" socket={socket} roomId={roomId} />
         )}
@@ -1550,6 +1722,10 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
   const setDecisionsLoading = useTaskStore(state => state.setDecisionsLoading);
   const setDecisionsError = useTaskStore(state => state.setDecisionsError);
   const upsertDecision = useTaskStore(state => state.upsertDecision);
+  const setReviewItems = useTaskStore(state => state.setReviewItems);
+  const setReviewLoading = useTaskStore(state => state.setReviewLoading);
+  const setReviewError = useTaskStore(state => state.setReviewError);
+  const removeReviewItem = useTaskStore(state => state.removeReviewItem);
   const setGeneratingTask = useTaskStore(state => state.setGeneratingTask);
 
   // Handle permanent hard deletion of items confirmed by user
@@ -1633,6 +1809,17 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
       handleGetDecisionsResponse(response, { setDecisions, setDecisionsLoading, setDecisionsError });
     });
 
+    const cancelReviewLoad = loadReviewItems({
+      socket,
+      roomId,
+      limit: 10,
+      offset: 0,
+      append: false,
+      setReviewItems,
+      setReviewLoading,
+      setReviewError,
+    });
+
     // Realtime message/AI pipeline event listeners
     const handleTaskCreated = (task) => {
       console.log("[SOCKET EVENT] task_created:", task);
@@ -1692,6 +1879,9 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
       }
     };
     const handleDecisionChanged = (decision) => upsertDecision(decision);
+    const handleReviewItemDismissed = ({ reviewItemId }) => {
+      if (reviewItemId) removeReviewItem(reviewItemId);
+    };
 
     socket.on('task_created', handleTaskCreated);
     socket.on('task_updated', handleTaskUpdated);
@@ -1707,6 +1897,7 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
     socket.on('summary_updated', handleSummaryUpdated);
     socket.on('decision_created', handleDecisionChanged);
     socket.on('decision_updated', handleDecisionChanged);
+    socket.on('review_item_dismissed', handleReviewItemDismissed);
 
     // AI processing indicators (server emits these around Gemini calls)
     const handleTaskGenerationStatus = ({ status }) => {
@@ -1733,12 +1924,14 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
       socket.off('summary_updated', handleSummaryUpdated);
       socket.off('decision_created', handleDecisionChanged);
       socket.off('decision_updated', handleDecisionChanged);
+      socket.off('review_item_dismissed', handleReviewItemDismissed);
 
       socket.off('task_generation_status', handleTaskGenerationStatus);
       socket.off('decision_analysis_status', handleDecisionAnalysisStatus);
       clearTimeout(decisionsLoadTimeout);
+      cancelReviewLoad();
     };
-  }, [socket, roomId, setTasks, setTasksError, setDocuments, setNotes, setDecisions, setDecisionsLoading, setDecisionsError, upsertTask, removeTask, upsertDocument, removeDocument, upsertNote, removeNote, upsertSummary, upsertDecision, setGeneratingTask]);
+  }, [socket, roomId, setTasks, setTasksError, setDocuments, setNotes, setDecisions, setDecisionsLoading, setDecisionsError, setReviewItems, setReviewLoading, setReviewError, removeReviewItem, upsertTask, removeTask, upsertDocument, removeDocument, upsertNote, removeNote, upsertSummary, upsertDecision, setGeneratingTask]);
 
   // ── Reset state on room change ───────────────────────────
   useEffect(() => {

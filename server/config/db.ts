@@ -362,6 +362,18 @@ const connectDB = async () => {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_tasks_assigned_to_user ON public.tasks(assigned_to_user_id);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_decisions_room_state_updated ON public.decisions(room_id, state, updated_at DESC);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_extraction_events_room_disposition ON public.ai_extraction_events(room_id, disposition, created_at DESC);`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS public.ai_extraction_review_dismissals (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        room_id TEXT NOT NULL,
+        extraction_event_id UUID NOT NULL REFERENCES public.ai_extraction_events(id) ON DELETE CASCADE,
+        dismissed_by UUID REFERENCES public.users(id) ON DELETE SET NULL,
+        dismissed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (room_id, extraction_event_id)
+      );
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_extraction_review_dismissals_room ON public.ai_extraction_review_dismissals(room_id, dismissed_at DESC);`);
+    await client.query(`ALTER TABLE public.ai_extraction_review_dismissals ENABLE ROW LEVEL SECURITY;`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_ai_provider_attempt_budgets_updated ON public.ai_provider_attempt_budgets(updated_at DESC);`);
     await client.query(`
       CREATE TABLE IF NOT EXISTS public.rooms (

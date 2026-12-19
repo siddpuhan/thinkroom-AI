@@ -39,6 +39,11 @@ export const useTaskStore = create<any>((set: any, get: any) => ({
   roomMembers: [] as Array<{ userId: string; role: string; email: string | null; name: string | null }>,
   decisionsLoading: false,
   decisionsError: null as string | null,
+  reviewItems: [] as Array<any>,
+  reviewTotal: 0,
+  reviewHasMore: false,
+  reviewLoading: false,
+  reviewError: null as string | null,
 
   // ─── Actions ──────────────────────────────────────────────
 
@@ -241,6 +246,38 @@ export const useTaskStore = create<any>((set: any, get: any) => ({
   },
 
   setGeneratingTask: (isGenerating: any) => set({ isGeneratingTask: isGenerating }),
+
+  setReviewLoading: (loading: boolean) => set({ reviewLoading: loading }),
+  setReviewError: (error: string | null) => set({ reviewError: error }),
+  setReviewItems: (items: any[], meta: { total?: number; hasMore?: boolean; append?: boolean } = {}) => {
+    set((state: any) => {
+      const merged = meta.append ? [...(state.reviewItems || []), ...items] : items;
+      const seen = new Set<string>();
+      const deduped = merged.filter((item: any) => {
+        if (!item?.id || seen.has(item.id)) return false;
+        seen.add(item.id);
+        return true;
+      });
+      return {
+        reviewItems: deduped,
+        reviewTotal: typeof meta.total === 'number' ? meta.total : deduped.length,
+        reviewHasMore: Boolean(meta.hasMore),
+        reviewLoading: false,
+        reviewError: null,
+      };
+    });
+  },
+  removeReviewItem: (reviewItemId: string) => {
+    set((state: any) => {
+      const existed = (state.reviewItems || []).some((item: any) => item.id === reviewItemId);
+      const nextItems = (state.reviewItems || []).filter((item: any) => item.id !== reviewItemId);
+      const nextTotal = existed ? Math.max(0, Number(state.reviewTotal || 0) - 1) : Number(state.reviewTotal || 0);
+      return {
+        reviewItems: nextItems,
+        reviewTotal: nextTotal,
+      };
+    });
+  },
 
   // ─── Derived Selectors (stable — use inside components) ────
 

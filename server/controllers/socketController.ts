@@ -12,6 +12,7 @@ import { SummaryBuilder } from "../services/summary/SummaryBuilder.js";
 import { MemoryService } from "../services/memory/MemoryService.js";
 import { DecisionService } from "../services/decisions/DecisionService.js";
 import { SourceEvidenceService } from "../services/provenance/SourceEvidenceService.js";
+import { ExtractionReviewService } from "../services/ai/ExtractionReviewService.js";
 import { logger } from "../utils/logger.js";
 import { RoomAuthorizationService, Queryable } from "../services/auth/roomAuthorization.service.js";
 
@@ -577,6 +578,69 @@ export const setupSocket = (io: Server, deps?: SocketSetupDeps) => {
           ? err.message
           : "Failed to load source evidence";
         console.error(`[SOCKET] ❌ get_item_sources error:`, safeError);
+        if (typeof callback === "function") {
+          callback({ success: false, error: safeError });
+        }
+      }
+    });
+
+    socket.on("get_review_items", async ({ roomId, limit, offset } = {}, callback) => {
+      try {
+        const db = resolveDB();
+        const authorizedRoomId = await RoomAuthorizationService.requireAuthorizedSocketRoom(
+          socket as any,
+          roomId,
+          db
+        );
+        const result = await ExtractionReviewService.listReviewItems(
+          authorizedRoomId,
+          { limit, offset },
+          db
+        );
+        if (typeof callback === "function") {
+          callback({ success: true, ...result });
+        }
+      } catch (err: any) {
+        const safeError = err?.message === "Unauthorized room access"
+          ? "Unauthorized room access"
+          : "Failed to load review items";
+        console.error(`[SOCKET] ❌ get_review_items error:`, safeError);
+        if (typeof callback === "function") {
+          callback({ success: false, error: safeError });
+        }
+      }
+    });
+
+    socket.on("dismiss_review_item", async ({ roomId, reviewItemId } = {}, callback) => {
+      try {
+        const db = resolveDB();
+        const authorizedRoomId = await RoomAuthorizationService.requireAuthorizedSocketRoom(
+          socket as any,
+          roomId,
+          db
+        );
+        const dismissed = await ExtractionReviewService.dismissReviewItem(
+          authorizedRoomId,
+          reviewItemId,
+          getUserId(),
+          db
+        );
+        io.to(authorizedRoomId).emit("review_item_dismissed", {
+          reviewItemId: dismissed.reviewItemId,
+        });
+        if (typeof callback === "function") {
+          callback({ success: true, reviewItemId: dismissed.reviewItemId });
+        }
+      } catch (err: any) {
+        const knownErrors = [
+          "Unauthorized room access",
+          "Invalid reviewItemId",
+          "Review item not found",
+        ];
+        const safeError = knownErrors.includes(err?.message)
+          ? err.message
+          : "Failed to dismiss review item";
+        console.error(`[SOCKET] ❌ dismiss_review_item error:`, safeError);
         if (typeof callback === "function") {
           callback({ success: false, error: safeError });
         }
