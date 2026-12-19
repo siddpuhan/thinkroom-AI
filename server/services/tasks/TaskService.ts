@@ -444,11 +444,19 @@ export class TaskService {
     actorId?: string | null,
     client?: any
   ) {
-    const db = client || getDB();
-    const currentResult = await db.query(
-      `SELECT * FROM tasks WHERE id = $1 AND room_id = $2 AND is_deleted = false FOR UPDATE`,
-      [taskId, roomId]
-    );
+    const dbOrPool = client || getDB();
+    const ownsTransaction = typeof dbOrPool?.connect === 'function';
+    const db = ownsTransaction ? await dbOrPool.connect() : dbOrPool;
+
+    try {
+      if (ownsTransaction) {
+        await db.query('BEGIN');
+      }
+
+      const currentResult = await db.query(
+        `SELECT * FROM tasks WHERE id = $1 AND room_id = $2 AND is_deleted = false FOR UPDATE`,
+        [taskId, roomId]
+      );
     const current = currentResult.rows[0];
     if (!current) {
       throw new Error(`Task ${taskId} not found in room ${roomId}`);
@@ -539,9 +547,12 @@ export class TaskService {
       }
     }
 
-    if (changes.length === 0) {
-      return current;
-    }
+      if (changes.length === 0) {
+        if (ownsTransaction) {
+          await db.query('COMMIT');
+        }
+        return current;
+      }
 
     const values = changes.map((c) => c.value);
     const assignments = changes.map((c, idx) => `${c.column} = $${idx + 1}`);
@@ -571,19 +582,28 @@ export class TaskService {
         !Number.isNaN(new Date(change.value as any).getTime()) &&
         new Date(change.previous as any).getTime() === new Date(change.value as any).getTime();
       if (!sameDeadlineInstant && String(change.previous ?? '') !== String(change.value ?? '')) {
-        try {
-          await db.query(
-            `INSERT INTO task_activity (task_id, activity_type, actor_id, metadata)
-             VALUES ($1, 'field_updated', $2, $3::jsonb)`,
-            [taskId, actorId || 'SYSTEM', JSON.stringify({ field: change.field, previous_value: change.previous, new_value: change.value })]
-          );
-        } catch {
-          // non-fatal
-        }
+        await db.query(
+          `INSERT INTO task_activity (task_id, activity_type, actor_id, metadata)
+           VALUES ($1, 'field_updated', $2, $3::jsonb)`,
+          [taskId, actorId || 'SYSTEM', JSON.stringify({ field: change.field, previous_value: change.previous, new_value: change.value })]
+        );
       }
     }
 
+    if (ownsTransaction) {
+      await db.query('COMMIT');
+    }
     return result.rows[0];
+    } catch (err) {
+      if (ownsTransaction) {
+        await db.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      if (ownsTransaction && typeof db.release === 'function') {
+        db.release();
+      }
+    }
   }
 
   static async softDelete(taskId: string, roomId: string, actorId?: string, client?: any) {

@@ -1319,3 +1319,205 @@ test('task UI actions block duplicates, handle timeouts/disconnects, and preserv
   assert.equal(pendingId, null);
   assert.match(storeState.tasksError || '', /Disconnected/i);
 });
+
+test('TaskService.updateManualDetails rolls back task and assignments on assignment or activity failure and retries cleanly', async () => {
+  let committedTask: any = {
+    id: taskId,
+    room_id: roomA,
+    title: 'Original title',
+    description: 'Original desc',
+    priority: 'medium',
+    status: 'pending',
+    deadline: null,
+    deadline_precision: null,
+    deadline_timezone: null,
+    deadline_source_text: null,
+    assigned_to_name: null,
+    assigned_to_user_id: null,
+    assignment_verification: 'unassigned',
+    is_deleted: false,
+  };
+  let committedAssignments: Array<{ task_id: string; user_id: string }> = [];
+  let committedActivities: any[] = [];
+  let failAssignmentInsert = true;
+  let failActivityInsert = false;
+  let releaseCount = 0;
+  let lockBusy = false;
+  const lockWaiters: Array<() => void> = [];
+
+  const pool = {
+    async query(sql: string, values: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.startsWith('SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2')) {
+        return values[0] === roomA && values[1] === userA ? { rows: [{ '?column?': 1 }] } : { rows: [] };
+      }
+      return { rows: [] };
+    },
+    async connect() {
+      let draftTask: any = null;
+      let draftAssignments: Array<{ task_id: string; user_id: string }> | null = null;
+      let draftActivities: any[] = [];
+      let holdsLock = false;
+
+      const unlock = () => {
+        if (holdsLock) {
+          holdsLock = false;
+          lockBusy = false;
+          const next = lockWaiters.shift();
+          if (next) next();
+        }
+      };
+
+      return {
+        async query(sql: string, values: unknown[] = []) {
+          const normalized = sql.replace(/\s+/g, ' ').trim();
+          if (normalized === 'BEGIN') {
+            draftTask = { ...committedTask };
+            draftAssignments = [...committedAssignments];
+            draftActivities = [...committedActivities];
+            return { rows: [] };
+          }
+          if (normalized === 'COMMIT') {
+            committedTask = draftTask;
+            committedAssignments = draftAssignments!;
+            committedActivities = draftActivities;
+            unlock();
+            return { rows: [] };
+          }
+          if (normalized === 'ROLLBACK') {
+            draftTask = null;
+            draftAssignments = null;
+            draftActivities = [];
+            unlock();
+            return { rows: [] };
+          }
+          if (normalized.startsWith('SELECT * FROM tasks WHERE id = $1 AND room_id = $2 AND is_deleted = false FOR UPDATE')) {
+            if (lockBusy) {
+              await new Promise<void>((resolve) => lockWaiters.push(resolve));
+            }
+            lockBusy = true;
+            holdsLock = true;
+            draftTask = { ...committedTask };
+            draftAssignments = [...committedAssignments];
+            draftActivities = [...committedActivities];
+            return values[0] === taskId && values[1] === roomA ? { rows: [{ ...draftTask }] } : { rows: [] };
+          }
+          if (normalized.startsWith('SELECT timezone FROM room_ai_settings')) {
+            return { rows: [{ timezone: 'UTC' }] };
+          }
+          if (normalized.startsWith('SELECT rm.user_id,')) {
+            return values[0] === roomA && values[1] === userA
+              ? { rows: [{ user_id: userA, display_name: 'Alice' }] }
+              : { rows: [] };
+          }
+          if (normalized.startsWith('UPDATE tasks SET')) {
+            const setClause = normalized.slice(normalized.indexOf('SET ') + 4, normalized.indexOf(', updated_at'));
+            const parts = setClause.split(',').map((s) => s.trim());
+            parts.forEach((part, idx) => {
+              const col = part.split('=')[0].trim();
+              draftTask[col] = values[idx];
+            });
+            return { rows: [{ ...draftTask }] };
+          }
+          if (normalized.startsWith('DELETE FROM task_assignments')) {
+            draftAssignments = draftAssignments!.filter((a) => a.task_id !== values[0]);
+            return { rows: [] };
+          }
+          if (normalized.startsWith('INSERT INTO task_assignments')) {
+            if (failAssignmentInsert) throw new Error('simulated assignment constraint failure');
+            draftAssignments!.push({ task_id: String(values[0]), user_id: String(values[1]) });
+            return { rows: [] };
+          }
+          if (normalized.startsWith('INSERT INTO task_activity')) {
+            if (failActivityInsert) throw new Error('simulated activity write failure');
+            draftActivities.push({ task_id: values[0], metadata: values[2] });
+            return { rows: [] };
+          }
+          return { rows: [] };
+        },
+        release() {
+          releaseCount++;
+          unlock();
+        }
+      };
+    }
+  };
+
+  const middlewares: any[] = [];
+  let onConnection: any = null;
+  const emitted: Array<{ room: string; event: string; payload: any }> = [];
+  setupSocket(
+    {
+      use: (fn: any) => middlewares.push(fn),
+      on: (ev: string, fn: any) => { if (ev === 'connection') onConnection = fn; },
+      to: (r: string) => ({ emit: (ev: string, p: any) => emitted.push({ room: r, event: ev, payload: p }) }),
+    } as any,
+    { db: pool, verifyToken: async () => ({ id: userA, email: 'a@example.com' }) }
+  );
+
+  const handlers = new Map<string, (...args: any[]) => any>();
+  const sock: any = {
+    id: 'sa-tx',
+    handshake: { auth: { token: 'ok' } },
+    rooms: new Set(['sa-tx', roomA]),
+    on: (ev: string, fn: any) => handlers.set(ev, fn),
+    emit: () => {},
+  };
+  await middlewares[0](sock, (err: any) => assert.ifError(err));
+  onConnection(sock);
+
+  // 1. Assignment insertion fails after UPDATE tasks -> full rollback, 0 broadcasts, failed ack
+  let failAck: any;
+  await handlers.get('update_task')!(
+    { taskId, title: 'Rolled back title', priority: 'urgent', assigneeUserId: userA, roomId: roomA },
+    (res: any) => { failAck = res; }
+  );
+  assert.equal(failAck.success, false);
+  assert.equal(failAck.error, 'Failed to update task');
+  assert.equal(emitted.length, 0);
+  assert.equal(committedTask.title, 'Original title');
+  assert.equal(committedTask.priority, 'medium');
+  assert.equal(committedTask.assigned_to_user_id, null);
+  assert.equal(committedAssignments.length, 0);
+  assert.equal(committedActivities.length, 0);
+  assert.equal(releaseCount, 1);
+
+  // 2. Activity insertion failure also rolls back
+  failAssignmentInsert = false;
+  failActivityInsert = true;
+  let actFailAck: any;
+  await handlers.get('update_task')!(
+    { taskId, title: 'Activity fail title', assigneeUserId: userA, roomId: roomA },
+    (res: any) => { actFailAck = res; }
+  );
+  assert.equal(actFailAck.success, false);
+  assert.equal(emitted.length, 0);
+  assert.equal(committedTask.title, 'Original title');
+  assert.equal(committedAssignments.length, 0);
+  assert.equal(releaseCount, 2);
+
+  // 3. Retry succeeds once and broadcasts once
+  failActivityInsert = false;
+  let okAck: any;
+  await handlers.get('update_task')!(
+    { taskId, title: 'Committed title', priority: 'high', assigneeUserId: userA, roomId: roomA },
+    (res: any) => { okAck = res; }
+  );
+  assert.equal(okAck.success, true);
+  assert.equal(okAck.task.title, 'Committed title');
+  assert.equal(committedTask.title, 'Committed title');
+  assert.equal(committedAssignments.length, 1);
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].event, 'task_updated');
+  assert.equal(releaseCount, 3);
+
+  // 4. Serialized concurrent edits complete cleanly without corrupting state
+  const [c1, c2] = await Promise.all([
+    TaskService.updateManualDetails(taskId, { priority: 'low' }, roomA, userA, pool),
+    TaskService.updateManualDetails(taskId, { title: 'Concurrent final' }, roomA, userA, pool),
+  ]);
+  assert.ok(c1 && c2);
+  assert.equal(committedTask.title, 'Concurrent final');
+  assert.equal(committedTask.priority, 'low');
+  assert.equal(releaseCount, 5);
+});
