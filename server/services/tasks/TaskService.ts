@@ -4,6 +4,8 @@
 import { getDB } from '../../config/db.js';
 import { areTasksSimilar } from '../ai/DeduplicationService.js';
 import { ExtractionEvent } from '../ai/ExtractionContract.js';
+import { DeadlineService } from '../ai/DeadlineService.js';
+import { safeTimezone } from '../ai/ExtractionContextBuilder.js';
 
 export class TaskService {
   static async recordSourcesStrict(taskId: string, messageIds: string[], client: any) {
@@ -426,6 +428,161 @@ export class TaskService {
     if (result.rows.length === 0) {
       throw new Error(`Task ${taskId} not found in room ${roomId}`);
     }
+    return result.rows[0];
+  }
+
+  static async updateManualDetails(
+    taskId: string,
+    updates: {
+      title?: unknown;
+      description?: unknown;
+      priority?: unknown;
+      deadline?: unknown;
+      assigneeUserId?: unknown;
+    },
+    roomId: string,
+    actorId?: string | null,
+    client?: any
+  ) {
+    const db = client || getDB();
+    const currentResult = await db.query(
+      `SELECT * FROM tasks WHERE id = $1 AND room_id = $2 AND is_deleted = false FOR UPDATE`,
+      [taskId, roomId]
+    );
+    const current = currentResult.rows[0];
+    if (!current) {
+      throw new Error(`Task ${taskId} not found in room ${roomId}`);
+    }
+
+    const changes: Array<{ field: string; column: string; value: unknown; previous: unknown }> = [];
+
+    if (updates.title !== undefined) {
+      const trimmedTitle = typeof updates.title === 'string' ? updates.title.trim() : '';
+      if (!trimmedTitle || trimmedTitle.length > 300) {
+        throw new Error('Title must be between 1 and 300 characters');
+      }
+      changes.push({ field: 'title', column: 'title', value: trimmedTitle, previous: current.title });
+    }
+
+    if (updates.description !== undefined) {
+      if (updates.description !== null && typeof updates.description !== 'string') {
+        throw new Error('Invalid description');
+      }
+      const trimmedDesc = typeof updates.description === 'string' ? updates.description.trim() : '';
+      if (trimmedDesc.length > 4000) {
+        throw new Error('Description must be at most 4000 characters');
+      }
+      changes.push({ field: 'description', column: 'description', value: trimmedDesc, previous: current.description });
+    }
+
+    if (updates.priority !== undefined) {
+      const validPriorities = ['low', 'medium', 'high', 'urgent'];
+      if (typeof updates.priority !== 'string' || !validPriorities.includes(updates.priority)) {
+        throw new Error('Invalid priority');
+      }
+      changes.push({ field: 'priority', column: 'priority', value: updates.priority, previous: current.priority });
+    }
+
+    if (updates.deadline !== undefined) {
+      if (updates.deadline === null || updates.deadline === '') {
+        changes.push({ field: 'deadline', column: 'deadline', value: null, previous: current.deadline });
+        changes.push({ field: 'deadline_precision', column: 'deadline_precision', value: null, previous: current.deadline_precision });
+        changes.push({ field: 'deadline_timezone', column: 'deadline_timezone', value: null, previous: current.deadline_timezone });
+        changes.push({ field: 'deadline_source_text', column: 'deadline_source_text', value: null, previous: current.deadline_source_text });
+      } else if (typeof updates.deadline === 'string') {
+        const settingsRes = await db.query(`SELECT timezone FROM room_ai_settings WHERE room_id = $1`, [roomId]);
+        const roomTimezone = safeTimezone(settingsRes.rows[0]?.timezone);
+        const normalized = DeadlineService.normalizeDateString(updates.deadline, roomTimezone);
+        if (!normalized) {
+          throw new Error('Invalid deadline date (expected YYYY-MM-DD)');
+        }
+        changes.push({ field: 'deadline', column: 'deadline', value: normalized.iso, previous: current.deadline });
+        changes.push({ field: 'deadline_precision', column: 'deadline_precision', value: normalized.precision, previous: current.deadline_precision });
+        changes.push({ field: 'deadline_timezone', column: 'deadline_timezone', value: normalized.timezone, previous: current.deadline_timezone });
+        changes.push({ field: 'deadline_source_text', column: 'deadline_source_text', value: normalized.source_text, previous: current.deadline_source_text });
+      } else {
+        throw new Error('Invalid deadline');
+      }
+    }
+
+    let resolvedAssigneeId: string | null | undefined = undefined;
+    if (updates.assigneeUserId !== undefined) {
+      if (updates.assigneeUserId === null || updates.assigneeUserId === '') {
+        resolvedAssigneeId = null;
+        changes.push({ field: 'assigned_to_name', column: 'assigned_to_name', value: null, previous: current.assigned_to_name });
+        changes.push({ field: 'assigned_to_user_id', column: 'assigned_to_user_id', value: null, previous: current.assigned_to_user_id });
+        changes.push({ field: 'assignment_verification', column: 'assignment_verification', value: 'unassigned', previous: current.assignment_verification });
+      } else if (typeof updates.assigneeUserId === 'string') {
+        const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const candidateId = updates.assigneeUserId.trim();
+        if (!uuidRegex.test(candidateId)) {
+          throw new Error('Invalid assignee user ID');
+        }
+        const memberRes = await db.query(
+          `SELECT rm.user_id,
+                  COALESCE(NULLIF(trim(u.full_name), ''), NULLIF(trim(u.name), ''), u.email, 'Member') AS display_name
+           FROM room_members rm
+           LEFT JOIN users u ON u.id = rm.user_id
+           WHERE rm.room_id = $1 AND rm.user_id = $2
+           LIMIT 1`,
+          [roomId, candidateId]
+        );
+        if (memberRes.rows.length === 0) {
+          throw new Error('Assignee must be an authorized member of this room');
+        }
+        resolvedAssigneeId = candidateId;
+        changes.push({ field: 'assigned_to_name', column: 'assigned_to_name', value: memberRes.rows[0].display_name, previous: current.assigned_to_name });
+        changes.push({ field: 'assigned_to_user_id', column: 'assigned_to_user_id', value: candidateId, previous: current.assigned_to_user_id });
+        changes.push({ field: 'assignment_verification', column: 'assignment_verification', value: 'observed_participant', previous: current.assignment_verification });
+      } else {
+        throw new Error('Invalid assignee user ID');
+      }
+    }
+
+    if (changes.length === 0) {
+      return current;
+    }
+
+    const values = changes.map((c) => c.value);
+    const assignments = changes.map((c, idx) => `${c.column} = $${idx + 1}`);
+    values.push(taskId, roomId);
+    const result = await db.query(
+      `UPDATE tasks SET ${assignments.join(', ')}, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $${values.length - 1} AND room_id = $${values.length} RETURNING *`,
+      values
+    );
+
+    if (resolvedAssigneeId !== undefined) {
+      await db.query(`DELETE FROM task_assignments WHERE task_id = $1`, [taskId]);
+      if (resolvedAssigneeId) {
+        await db.query(
+          `INSERT INTO task_assignments (task_id, user_id) VALUES ($1, $2) ON CONFLICT (task_id, user_id) DO NOTHING`,
+          [taskId, resolvedAssigneeId]
+        );
+      }
+    }
+
+    for (const change of changes) {
+      const sameDeadlineInstant =
+        change.field === 'deadline' &&
+        change.previous &&
+        change.value &&
+        !Number.isNaN(new Date(change.previous as any).getTime()) &&
+        !Number.isNaN(new Date(change.value as any).getTime()) &&
+        new Date(change.previous as any).getTime() === new Date(change.value as any).getTime();
+      if (!sameDeadlineInstant && String(change.previous ?? '') !== String(change.value ?? '')) {
+        try {
+          await db.query(
+            `INSERT INTO task_activity (task_id, activity_type, actor_id, metadata)
+             VALUES ($1, 'field_updated', $2, $3::jsonb)`,
+            [taskId, actorId || 'SYSTEM', JSON.stringify({ field: change.field, previous_value: change.previous, new_value: change.value })]
+          );
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+
     return result.rows[0];
   }
 

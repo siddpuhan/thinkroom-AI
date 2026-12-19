@@ -12,6 +12,8 @@ import { AuthService } from './services/auth/auth.service.js';
 import { setupSocket } from './controllers/socketController.js';
 // @ts-ignore pure JS helper shared with frontend workspace
 import { handleGetDecisionsResponse, submitDecisionStateUpdate } from '../src/store/decisionActions.js';
+// @ts-ignore pure JS helper shared with frontend workspace
+import { submitTaskStatusUpdate, submitTaskDetailsUpdate } from '../src/store/taskActions.js';
 
 const roomA = 'room-a';
 const roomB = 'room-b';
@@ -1018,4 +1020,302 @@ test('decision UI submission prevents duplicates, handles missing ack/disconnect
   for (const fn of listeners.get('disconnect') || []) fn();
   assert.equal(pendingId, null);
   assert.match(storeState.decisionsError || '', /Disconnected/i);
+});
+
+test('task status and manual detail mutations enforce room isolation, timezone deadlines, member assignees, and acks', async () => {
+  const completedTaskId = '00000000-0000-4000-8000-000000000911';
+  const taskBId = '00000000-0000-4000-8000-000000000912';
+  const tasks = new Map<string, any>([
+    [taskId, {
+      id: taskId,
+      room_id: roomA,
+      title: 'Draft spec',
+      description: 'Initial',
+      priority: 'medium',
+      status: 'pending',
+      deadline: null,
+      deadline_precision: null,
+      deadline_timezone: null,
+      deadline_source_text: null,
+      assigned_to_name: null,
+      assigned_to_user_id: null,
+      assignment_verification: 'unassigned',
+      completed_at: null,
+      cancelled_at: null,
+      blocked_at: null,
+      is_deleted: false,
+    }],
+    [completedTaskId, {
+      id: completedTaskId,
+      room_id: roomA,
+      title: 'Completed task',
+      description: 'Done',
+      priority: 'low',
+      status: 'completed',
+      deadline: null,
+      deadline_precision: null,
+      deadline_timezone: null,
+      deadline_source_text: null,
+      assigned_to_name: null,
+      assigned_to_user_id: null,
+      assignment_verification: 'unassigned',
+      completed_at: '2026-12-10T10:00:00.000Z',
+      cancelled_at: null,
+      blocked_at: null,
+      is_deleted: false,
+    }],
+    [taskBId, {
+      id: taskBId,
+      room_id: roomB,
+      title: 'Room B task',
+      description: '',
+      priority: 'medium',
+      status: 'pending',
+      is_deleted: false,
+    }],
+  ]);
+
+  const db = {
+    async query(sql: string, values: unknown[] = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.startsWith('SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2')) {
+        const [r, u] = values;
+        const allowed = (r === roomA && u === userA) || (r === roomB && u === userB);
+        return { rows: allowed ? [{ '?column?': 1 }] : [] };
+      }
+      if (normalized.startsWith('SELECT rm.user_id,')) {
+        const [r, u] = values;
+        if (r === roomA && u === userA) {
+          return { rows: [{ user_id: userA, display_name: 'Alice' }] };
+        }
+        return { rows: [] };
+      }
+      if (normalized.startsWith('SELECT timezone FROM room_ai_settings')) {
+        return { rows: [{ timezone: 'America/New_York' }] };
+      }
+      if (normalized.startsWith('SELECT * FROM tasks WHERE id = $1 AND room_id = $2 AND is_deleted = false FOR UPDATE')) {
+        const row = tasks.get(String(values[0]));
+        return row && row.room_id === values[1] && !row.is_deleted ? { rows: [{ ...row }] } : { rows: [] };
+      }
+      if (normalized.startsWith('UPDATE tasks SET status = $1')) {
+        const [nextStatus, id, r] = values as [string, string, string];
+        const row = tasks.get(id);
+        if (!row || row.room_id !== r) return { rows: [] };
+        row.status = nextStatus;
+        row.completed_at = nextStatus === 'completed' ? (row.completed_at || '2026-12-19T10:00:00.000Z') : null;
+        row.cancelled_at = nextStatus === 'cancelled' ? (row.cancelled_at || '2026-12-19T10:00:00.000Z') : null;
+        row.blocked_at = nextStatus === 'blocked' ? (row.blocked_at || '2026-12-19T10:00:00.000Z') : null;
+        return { rows: [{ ...row }] };
+      }
+      if (normalized.startsWith('UPDATE tasks SET') && normalized.includes('WHERE id =')) {
+        const id = String(values[values.length - 2]);
+        const r = String(values[values.length - 1]);
+        const row = tasks.get(id);
+        if (!row || row.room_id !== r) return { rows: [] };
+        // Parse column assignments from `SET col1 = $1, col2 = $2, ...`
+        const setClause = normalized.slice(normalized.indexOf('SET ') + 4, normalized.indexOf(', updated_at'));
+        const parts = setClause.split(',').map((s) => s.trim());
+        parts.forEach((part, idx) => {
+          const col = part.split('=')[0].trim();
+          row[col] = values[idx];
+        });
+        return { rows: [{ ...row }] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  const middlewares: any[] = [];
+  let onConnection: any = null;
+  const emitted: Array<{ room: string; event: string; payload: any }> = [];
+  setupSocket(
+    {
+      use: (fn: any) => middlewares.push(fn),
+      on: (ev: string, fn: any) => { if (ev === 'connection') onConnection = fn; },
+      to: (r: string) => ({ emit: (ev: string, p: any) => emitted.push({ room: r, event: ev, payload: p }) }),
+    } as any,
+    {
+      db,
+      verifyToken: async (token: string) => {
+        if (token === 'token-a') return { id: userA, email: 'a@example.com' };
+        if (token === 'token-b') return { id: userB, email: 'b@example.com' };
+        throw new Error('Invalid token');
+      }
+    }
+  );
+
+  function makeSock(id: string, token: string, rooms: string[]) {
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const sock: any = {
+      id,
+      handshake: { auth: { token } },
+      rooms: new Set([id, ...rooms]),
+      on: (ev: string, fn: any) => handlers.set(ev, fn),
+      emit: () => {},
+      trigger: async (ev: string, ...args: any[]) => handlers.get(ev)?.(...args),
+    };
+    return sock;
+  }
+
+  const sockA = makeSock('sa-t', 'token-a', [roomA]);
+  await middlewares[0](sockA, (err: any) => assert.ifError(err));
+  onConnection(sockA);
+
+  const sockB = makeSock('sb-t', 'token-b', [roomB]);
+  await middlewares[0](sockB, (err: any) => assert.ifError(err));
+  onConnection(sockB);
+
+  // Block, Cancel, and completed-task Reopen transitions
+  let blockAck: any;
+  await sockA.trigger('update_task_status', { taskId, status: 'blocked', roomId: roomA }, (r: any) => { blockAck = r; });
+  assert.equal(blockAck.success, true);
+  assert.equal(blockAck.task.status, 'blocked');
+  assert.ok(blockAck.task.blocked_at);
+
+  let cancelAck: any;
+  await sockA.trigger('update_task_status', { taskId, status: 'cancelled', roomId: roomA }, (r: any) => { cancelAck = r; });
+  assert.equal(cancelAck.success, true);
+  assert.equal(cancelAck.task.status, 'cancelled');
+  assert.ok(cancelAck.task.cancelled_at);
+
+  let reopenAck: any;
+  await sockA.trigger('update_task_status', { taskId: completedTaskId, status: 'pending', roomId: roomA }, (r: any) => { reopenAck = r; });
+  assert.equal(reopenAck.success, true);
+  assert.equal(reopenAck.task.status, 'pending');
+  assert.equal(reopenAck.task.completed_at, null);
+
+  // Metadata correction on a completed task preserves completed status & completed_at
+  tasks.get(completedTaskId).status = 'completed';
+  tasks.get(completedTaskId).completed_at = '2026-12-10T10:00:00.000Z';
+  let metaAck: any;
+  await sockA.trigger('update_task', {
+    taskId: completedTaskId,
+    title: 'Completed task updated',
+    priority: 'urgent',
+    deadline: '2026-11-20',
+    assigneeUserId: userA,
+    roomId: roomA,
+  }, (r: any) => { metaAck = r; });
+  assert.equal(metaAck.success, true);
+  assert.equal(metaAck.task.status, 'completed');
+  assert.equal(metaAck.task.completed_at, '2026-12-10T10:00:00.000Z');
+  assert.equal(metaAck.task.priority, 'urgent');
+  assert.equal(metaAck.task.deadline, '2026-11-20T23:59:59-05:00');
+  assert.equal(metaAck.task.deadline_timezone, 'America/New_York');
+  assert.equal(metaAck.task.assigned_to_user_id, userA);
+  assert.equal(metaAck.task.assigned_to_name, 'Alice');
+
+  // Invalid inputs & non-member assignee rejected
+  let badMemberAck: any;
+  await sockA.trigger('update_task', { taskId, assigneeUserId: userB, roomId: roomA }, (r: any) => { badMemberAck = r; });
+  assert.equal(badMemberAck.success, false);
+  assert.match(badMemberAck.error, /authorized member/);
+
+  let badDateAck: any;
+  await sockA.trigger('update_task', { taskId, deadline: '2026-02-30', roomId: roomA }, (r: any) => { badDateAck = r; });
+  assert.equal(badDateAck.success, false);
+
+  let badPriorityAck: any;
+  await sockA.trigger('update_task', { taskId, priority: 'critical', roomId: roomA }, (r: any) => { badPriorityAck = r; });
+  assert.equal(badPriorityAck.success, false);
+
+  // Cross-room denial
+  let crossStatusAck: any;
+  await sockA.trigger('update_task_status', { taskId: taskBId, status: 'completed', roomId: roomA }, (r: any) => { crossStatusAck = r; });
+  assert.equal(crossStatusAck.success, false);
+
+  let crossUserAck: any;
+  await sockB.trigger('update_task', { taskId, title: 'Hijack', roomId: roomA }, (r: any) => { crossUserAck = r; });
+  assert.equal(crossUserAck.success, false);
+});
+
+test('task UI actions block duplicates, handle timeouts/disconnects, and preserve newer task_updated on failure', async () => {
+  const initialTask = { id: taskId, room_id: roomA, title: 'Draft spec', status: 'pending', priority: 'medium' };
+  const newerTask = { id: taskId, room_id: roomA, title: 'Updated by teammate', status: 'in_progress', priority: 'high' };
+  const storeState = { tasks: { [taskId]: initialTask } as Record<string, any>, tasksError: null as string | null };
+  const setTasksError = (err: string | null) => { storeState.tasksError = err; };
+  const upsertTask = (t: any) => { storeState.tasks[t.id] = t; };
+
+  let pendingId: string | null = null;
+  let savedAck: ((ack: any) => void) | null = null;
+  const listeners = new Map<string, Set<() => void>>();
+  let emitCount = 0;
+
+  const fakeSocket = {
+    on(ev: string, fn: () => void) {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev)!.add(fn);
+    },
+    off(ev: string, fn: () => void) { listeners.get(ev)?.delete(fn); },
+    emit(_ev: string, _payload: any, cb: (ack: any) => void) {
+      emitCount++;
+      savedAck = cb;
+    }
+  };
+
+  assert.equal(submitTaskStatusUpdate({
+    socket: fakeSocket,
+    roomId: roomA,
+    taskId,
+    nextStatus: 'blocked',
+    pendingId,
+    setPendingId: (id) => { pendingId = id; },
+    setTasksError,
+    upsertTask,
+    timeoutMs: 100,
+  }), true);
+  assert.equal(pendingId, taskId);
+
+  // Duplicate while pending blocked
+  assert.equal(submitTaskDetailsUpdate({
+    socket: fakeSocket,
+    roomId: roomA,
+    taskId,
+    updates: { title: 'Dup' },
+    pendingId,
+    setPendingId: (id) => { pendingId = id; },
+    setTasksError,
+    upsertTask,
+  }), false);
+  assert.equal(emitCount, 1);
+
+  // Newer real-time task_updated arrives; failed ack must NOT overwrite it
+  upsertTask(newerTask);
+  savedAck!({ success: false, error: 'Server rejected' });
+  assert.equal(pendingId, null);
+  assert.equal(storeState.tasks[taskId].status, 'in_progress');
+  assert.equal(storeState.tasks[taskId].title, 'Updated by teammate');
+  assert.equal(storeState.tasksError, 'Server rejected');
+
+  // Missing ack timeout clears pendingId
+  submitTaskDetailsUpdate({
+    socket: fakeSocket,
+    roomId: roomA,
+    taskId,
+    updates: { title: 'Save' },
+    pendingId,
+    setPendingId: (id) => { pendingId = id; },
+    setTasksError,
+    upsertTask,
+    timeoutMs: 15,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(pendingId, null);
+  assert.match(storeState.tasksError || '', /timed out/i);
+
+  // Disconnect clears pendingId
+  submitTaskStatusUpdate({
+    socket: fakeSocket,
+    roomId: roomA,
+    taskId,
+    nextStatus: 'cancelled',
+    pendingId,
+    setPendingId: (id) => { pendingId = id; },
+    setTasksError,
+    upsertTask,
+    timeoutMs: 5000,
+  });
+  for (const fn of listeners.get('disconnect') || []) fn();
+  assert.equal(pendingId, null);
+  assert.match(storeState.tasksError || '', /Disconnected/i);
 });

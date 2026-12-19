@@ -35,6 +35,8 @@ export const useTaskStore = create<any>((set: any, get: any) => ({
   
   // Async AI pipeline processing loading states
   isGeneratingTask: false,
+  tasksError: null as string | null,
+  roomMembers: [] as Array<{ userId: string; role: string; email: string | null; name: string | null }>,
   decisionsLoading: false,
   decisionsError: null as string | null,
 
@@ -168,6 +170,8 @@ export const useTaskStore = create<any>((set: any, get: any) => ({
 
   // ─── Decision Actions ─────────────────────────────────────
 
+  setTasksError: (error: string | null) => set({ tasksError: error }),
+  setRoomMembers: (members: any[]) => set({ roomMembers: Array.isArray(members) ? members : [] }),
   setDecisionsLoading: (loading: boolean) => set({ decisionsLoading: Boolean(loading) }),
   setDecisionsError: (error: string | null) => set({ decisionsError: error }),
 

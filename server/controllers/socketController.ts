@@ -183,41 +183,79 @@ export const setupSocket = (io: Server, deps?: SocketSetupDeps) => {
       }
     });
 
-    socket.on("update_task_status", async ({ taskId, status, roomId } = {}) => {
+    socket.on("update_task_status", async ({ taskId, status, roomId } = {}, callback) => {
       try {
-        if (!RoomAuthorizationService.isValidUuid(taskId)) throw new Error('Invalid taskId');
+        if (!RoomAuthorizationService.isValidUuid(taskId)) {
+          if (typeof callback === 'function') callback({ success: false, error: 'Invalid taskId' });
+          return;
+        }
         const authorizedRoomId = await RoomAuthorizationService.requireAuthorizedSocketRoom(
           socket as any,
           roomId,
           resolveDB()
         );
-        const updatedTask = await TaskService.updateStatus(taskId, status, authorizedRoomId, getUserId(), resolveDB());
-        io.to(authorizedRoomId).emit("task_updated", {
+        const updatedTask = await TaskService.updateStatus(taskId.trim(), status, authorizedRoomId, getUserId(), resolveDB());
+        const normalizedTask = {
           ...updatedTask,
           assignedToName: updatedTask.assigned_to_name || null,
-        });
+        };
+        io.to(authorizedRoomId).emit("task_updated", normalizedTask);
         MemoryService.triggerBackgroundRebuild(authorizedRoomId);
+        if (typeof callback === 'function') callback({ success: true, task: normalizedTask });
       } catch (err: any) {
         console.error(`[SOCKET] ❌ update_task_status error:`, err?.message);
+        const safeError = err?.message === 'Unauthorized room access'
+          ? 'Unauthorized room access'
+          : err?.message?.startsWith('Invalid status')
+            ? err.message
+            : 'Failed to update task status';
+        if (typeof callback === 'function') callback({ success: false, error: safeError });
       }
     });
 
-    socket.on("update_task", async ({ taskId, title, description, roomId } = {}) => {
+    socket.on("update_task", async ({ taskId, title, description, priority, deadline, assigneeUserId, roomId } = {}, callback) => {
       try {
-        if (!RoomAuthorizationService.isValidUuid(taskId)) throw new Error('Invalid taskId');
+        if (!RoomAuthorizationService.isValidUuid(taskId)) {
+          if (typeof callback === 'function') callback({ success: false, error: 'Invalid taskId' });
+          return;
+        }
+        const db = resolveDB();
         const authorizedRoomId = await RoomAuthorizationService.requireAuthorizedSocketRoom(
           socket as any,
           roomId,
-          resolveDB()
+          db
         );
-        const updatedTask = await TaskService.update(taskId, { title, description }, authorizedRoomId, resolveDB());
-        io.to(authorizedRoomId).emit("task_updated", {
+        const updatedTask = await TaskService.updateManualDetails(
+          taskId.trim(),
+          { title, description, priority, deadline, assigneeUserId },
+          authorizedRoomId,
+          getUserId(),
+          db
+        );
+        const normalizedTask = {
           ...updatedTask,
           assignedToName: updatedTask.assigned_to_name || null,
-        });
+        };
+        io.to(authorizedRoomId).emit("task_updated", normalizedTask);
         MemoryService.triggerBackgroundRebuild(authorizedRoomId);
+        if (typeof callback === 'function') callback({ success: true, task: normalizedTask });
       } catch (err: any) {
         console.error(`[SOCKET] ❌ update_task error:`, err?.message);
+        const knownErrors = [
+          'Unauthorized room access',
+          'Title must be between 1 and 300 characters',
+          'Invalid description',
+          'Description must be at most 4000 characters',
+          'Invalid priority',
+          'Invalid deadline date (expected YYYY-MM-DD)',
+          'Invalid deadline',
+          'Invalid assignee user ID',
+          'Assignee must be an authorized member of this room',
+        ];
+        const safeError = knownErrors.includes(err?.message)
+          ? err.message
+          : 'Failed to update task';
+        if (typeof callback === 'function') callback({ success: false, error: safeError });
       }
     });
 

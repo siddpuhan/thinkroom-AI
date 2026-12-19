@@ -85,6 +85,34 @@ export class DeadlineService {
     };
   }
 
+  static normalizeDateString(dateStr: string, timezone: string): DeadlineCandidate | null {
+    if (!isValidTimezone(timezone)) return null;
+    const trimmed = dateStr.trim();
+    const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const probe = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    const initialOffset = timezoneOffsetAt(probe, timezone);
+    if (!initialOffset) return null;
+    const candidateIso = `${trimmed}T23:59:59${initialOffset}`;
+    const resolvedOffset = timezoneOffsetAt(new Date(candidateIso), timezone) || initialOffset;
+    return {
+      iso: `${trimmed}T23:59:59${resolvedOffset}`,
+      precision: "date",
+      timezone,
+      source_text: trimmed
+    };
+  }
+
   static validate(candidate: DeadlineCandidate): string | null {
     if (!isValidTimezone(candidate.timezone)) return `Invalid IANA timezone: ${candidate.timezone}`;
     const instant = new Date(candidate.iso);
