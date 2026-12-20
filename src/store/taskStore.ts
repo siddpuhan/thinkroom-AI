@@ -247,6 +247,31 @@ export const useTaskStore = create<any>((set: any, get: any) => ({
 
   setGeneratingTask: (isGenerating: any) => set({ isGeneratingTask: isGenerating }),
 
+  resetWorkspace: () => set({
+    tasks: {},
+    documents: {},
+    notes: {},
+    summaries: {},
+    decisions: {},
+    isPanelOpen: false,
+    latestTask: null,
+    latestDocument: null,
+    latestNote: null,
+    showNotification: false,
+    notificationType: null,
+    newTaskCount: 0,
+    isGeneratingTask: false,
+    tasksError: null,
+    roomMembers: [],
+    decisionsLoading: false,
+    decisionsError: null,
+    reviewItems: [],
+    reviewTotal: 0,
+    reviewHasMore: false,
+    reviewLoading: false,
+    reviewError: null,
+  }),
+
   setReviewLoading: (loading: boolean) => set({ reviewLoading: loading }),
   setReviewError: (error: string | null) => set({ reviewError: error }),
   setReviewItems: (items: any[], meta: { total?: number; hasMore?: boolean; append?: boolean } = {}) => {

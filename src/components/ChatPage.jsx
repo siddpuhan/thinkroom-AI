@@ -5,14 +5,14 @@ import { io } from 'socket.io-client';
 import { useUser, useSupabase } from '@/components/SupabaseProvider';
 import MessageBubble from '../MessageBubble';
 import AnimatedBackground from '../AnimatedBackground';
-import { fetchMessagesApi, sendMessageApi } from '../api/messagesApi';
+import { fetchMessagesApi, sendMessageApi, classifyMessageApiError } from '../api/messagesApi';
 import { clearOfflineMessages, getOfflineMessages, queueOfflineMessage, saveOfflineMessages } from '../utils/offlineSync';
+import { clearRoomScopedStorage, resetRoomUiState, performSignOut } from '../utils/roomSession';
 import '../App.css';
 
 import { useChatStore } from '../store/chatStore';
 import { useTaskStore } from '../store/taskStore';
 import ChatInput from './chat/ChatInput';
-import { logout } from '@/app/actions';
 
 const AITaskWorkspace = lazy(() =>
   import('./tasks/AITaskWorkspace.jsx').then((module) => ({
@@ -232,12 +232,7 @@ export default function ChatPage() {
   }, [showMemoryDebug, activeRoom, supabase]);
 
    useEffect(() => {
-      const savedRoom = localStorage.getItem("roomId");
-      if (savedRoom) {
-        setRoomInput(savedRoom);
-        setActiveRoom(savedRoom);
-        activeRoomRef.current = savedRoom;
-      }
+      clearRoomScopedStorage();
     }, []);
 
 
@@ -501,13 +496,13 @@ useEffect(() => {
         const allMessages = await fetchMessagesApi(token, activeRoom);
         setMessages((prev) => mergeMessages(allMessages, prev));
       } catch (error) {
-        if (error.message?.includes('Cannot connect to server') || error.message?.includes('Failed to fetch')) {
-          console.warn('[API] Backend server on port 5000 is not reachable:', error.message);
-          setMessageError('Cannot connect to the server. Make sure the backend is running on port 5000.');
+        const classified = classifyMessageApiError(error);
+        if (classified.logLevel === 'warn') {
+          console.warn(`[API] ${classified.kind}:`, classified.userMessage);
         } else {
           console.error('Failed to load messages:', error);
-          setMessageError('Failed to load messages');
         }
+        setMessageError(classified.userMessage);
       } finally {
         setLoadingMessages(false);
       }
@@ -712,6 +707,10 @@ useEffect(() => {
          socketRef.current.emit("leave-room", activeRoomRef.current);
        }
 
+       useTaskStore.getState().resetWorkspace();
+       useChatStore.getState().resetChat();
+       clearRoomScopedStorage();
+
        setRoomRole(payload.role || 'member');
        setRoomJoinFeedback({
          type: 'success',
@@ -719,8 +718,8 @@ useEffect(() => {
        });
        activeRoomRef.current = roomId;
        setMessages([]);
+       setMessageError('');
        setActiveRoom(roomId);
-       (typeof window !== "undefined" ? localStorage.setItem.bind(localStorage) : () => {})("roomId", roomId);
        if (socketRef.current) {
          socketRef.current.emit('join-room', roomId, (ack) => {
            if (ack && ack.success === false) {
@@ -764,18 +763,40 @@ useEffect(() => {
     }
   };
 
+  const resetCurrentRoomState = useCallback(() => {
+    resetRoomUiState({
+      socket: socketRef.current,
+      activeRoomRef,
+      setActiveRoom,
+      setRoomInput,
+      setRoomRole,
+      setRoomJoinFeedback,
+      setInviteFeedback,
+      setMessages,
+      setMessageError,
+      resetTaskWorkspace: () => useTaskStore.getState().resetWorkspace(),
+      resetChatState: () => useChatStore.getState().resetChat(),
+    });
+  }, []);
+
   const handleLeaveRoom = () => {
-    if (activeRoomRef.current && socketRef.current) {
-      socketRef.current.emit("leave-room", activeRoomRef.current);
-    }
-    activeRoomRef.current = '';
-    setActiveRoom('');
-    setRoomRole(null);
-    setRoomJoinFeedback(null);
-    setInviteFeedback(null);
-    setRoomInput('');
-    setMessages([]);
-    (typeof window !== "undefined" ? localStorage.removeItem.bind(localStorage) : () => {})("roomId");
+    resetCurrentRoomState();
+  };
+
+  const handleSignOut = async () => {
+    await performSignOut({
+      socket: socketRef.current,
+      socketRef,
+      setSocketInstance,
+      activeRoomRef,
+      resetUiState: resetCurrentRoomState,
+      signOut: () => supabase.auth.signOut({ scope: 'global' }),
+      navigate: (path) => {
+        if (typeof window !== 'undefined') {
+          window.location.assign(path);
+        }
+      },
+    });
   };
 
   const handleRecap = () => {
@@ -870,20 +891,19 @@ useEffect(() => {
                   (currentUserNameRef.current?.[0] || user?.email?.[0] || '?').toUpperCase()
                 )}
               </motion.div>
-              <form action={logout}>
-                <motion.button
-                  type="submit"
-                  className="cmd-btn cmd-btn-icon"
-                  title="Sign Out"
-                  whileHover={{ scale: 1.05 }}
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                    <polyline points="16 17 21 12 16 7" />
-                    <line x1="21" y1="12" x2="9" y2="12" />
-                  </svg>
-                </motion.button>
-              </form>
+              <motion.button
+                type="button"
+                onClick={handleSignOut}
+                className="cmd-btn cmd-btn-icon"
+                title="Sign Out"
+                whileHover={{ scale: 1.05 }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                  <polyline points="16 17 21 12 16 7" />
+                  <line x1="21" y1="12" x2="9" y2="12" />
+                </svg>
+              </motion.button>
             </div>
           </div>
 

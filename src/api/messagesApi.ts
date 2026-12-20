@@ -1,6 +1,9 @@
 // @ts-nocheck
 import { API_BASE_URL } from '../apiConfig';
+import { ApiError, classifyMessageApiError, createHttpError } from './messageError.js';
 const BASE_URL = API_BASE_URL;
+
+export { ApiError, classifyMessageApiError, createHttpError };
 
 export const fetchMessagesApi = async (token, roomId) => {
   const headers = {};
@@ -16,19 +19,27 @@ export const fetchMessagesApi = async (token, roomId) => {
       headers,
     });
   } catch (err) {
-    if (err instanceof TypeError && err.message === 'Failed to fetch') {
-      throw new Error('Cannot connect to server. Please make sure the backend is running on port 5000.');
+    if (err instanceof TypeError) {
+      throw new ApiError(
+        'Cannot connect to server. Please make sure the backend is running on port 5000.',
+        { status: 0, isNetworkError: true, code: 'NETWORK_ERROR' }
+      );
     }
     throw err;
   }
 
+  const payload = await response.json().catch(() => null);
+
   if (!response.ok) {
-    throw new Error(`Failed to fetch messages: ${response.status}`);
+    throw createHttpError(response.status, payload, 'Unable to load messages');
   }
 
-  const payload = await response.json();
-  if (!payload.success) {
-    throw new Error(payload.message || 'Failed to fetch messages');
+  if (!payload?.success) {
+    throw new ApiError(payload?.message || 'Unable to load messages', {
+      status: response.status,
+      isNetworkError: false,
+      code: 'API_FAILURE',
+    });
   }
 
   return payload.data || [];
@@ -57,19 +68,27 @@ export const sendMessageApi = async (text, sender_id, token = null, sender_name 
       }),
     });
   } catch (err) {
-    if (err instanceof TypeError && err.message === 'Failed to fetch') {
-      throw new Error('Cannot connect to server. Please make sure the backend is running on port 5000.');
+    if (err instanceof TypeError) {
+      throw new ApiError(
+        'Cannot connect to server. Please make sure the backend is running on port 5000.',
+        { status: 0, isNetworkError: true, code: 'NETWORK_ERROR' }
+      );
     }
     throw err;
   }
 
+  const payload = await response.json().catch(() => null);
+
   if (!response.ok) {
-    throw new Error(`Failed to send message: ${response.status}`);
+    throw createHttpError(response.status, payload, 'Unable to send message');
   }
 
-  const payload = await response.json();
-  if (!payload.success) {
-    throw new Error(payload.message || 'Failed to send message');
+  if (!payload?.success) {
+    throw new ApiError(payload?.message || 'Unable to send message', {
+      status: response.status,
+      isNetworkError: false,
+      code: 'API_FAILURE',
+    });
   }
 
   return payload.data;

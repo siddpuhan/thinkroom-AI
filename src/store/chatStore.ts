@@ -40,5 +40,10 @@ export const useChatStore = create((set) => ({
     return {
       streamingMessages: rest
     };
+  }),
+
+  resetChat: () => set({
+    streamingMessages: {},
+    roomId: '',
   })
 }));

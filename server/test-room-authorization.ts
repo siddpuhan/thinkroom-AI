@@ -21,6 +21,10 @@ import { ExtractionReviewService, mapEventTypeToCategory } from './services/ai/E
 import { ExtractionEventService } from './services/ai/ExtractionEventService.js';
 // @ts-ignore pure JS helper shared with frontend workspace
 import { loadReviewItems, submitDismissReviewItem } from '../src/store/reviewActions.js';
+// @ts-ignore pure JS helper shared with frontend workspace
+import { clearRoomScopedStorage, resetRoomUiState, performSignOut } from '../src/utils/roomSession.js';
+// @ts-ignore pure JS helper shared with frontend workspace
+import { ApiError, classifyMessageApiError, createHttpError } from '../src/api/messageError.js';
 
 const roomA = 'room-a';
 const roomB = 'room-b';
@@ -2142,4 +2146,112 @@ test('reviewActions handles loading, error acknowledgement, timeout, and dismiss
   });
   assert.equal(removedId, null);
   assert.equal(errorState, 'Review item not found');
+});
+
+test('createHttpError and classifyMessageApiError distinguish HTTP 401, HTTP 403, and genuine network errors', async () => {
+  // 1. HTTP 403 Forbidden
+  const err403 = createHttpError(403, { success: false, message: 'Unauthorized room access' }, 'Unable to load messages');
+  const c403 = classifyMessageApiError(err403);
+  assert.equal(c403.kind, 'forbidden');
+  assert.match(c403.userMessage, /Unauthorized room access|Access denied/i);
+  assert.equal(c403.userMessage.includes('5000'), false);
+
+  // 2. HTTP 401 Unauthorized
+  const err401 = createHttpError(401, { success: false, message: 'Invalid or expired token' }, 'Unable to load messages');
+  const c401 = classifyMessageApiError(err401);
+  assert.equal(c401.kind, 'auth');
+  assert.match(c401.userMessage, /Authentication required/i);
+  assert.equal(c401.userMessage.includes('5000'), false);
+
+  // 3. Genuine network failure
+  const errNet = new ApiError('Cannot connect to server. Please make sure the backend is running on port 5000.', {
+    status: 0,
+    isNetworkError: true,
+    code: 'NETWORK_ERROR',
+  });
+  const cNet = classifyMessageApiError(errNet);
+  assert.equal(cNet.kind, 'network');
+  assert.match(cNet.userMessage, /port 5000/i);
+
+  // 4. Verify messagesApi.ts never throws "Failed to fetch messages"
+  const messagesApiSource = fs.readFileSync(new URL('../src/api/messagesApi.ts', import.meta.url), 'utf8');
+  assert.equal(messagesApiSource.includes('Failed to fetch messages'), false);
+});
+
+test('roomSession clears only roomId, resets room-scoped UI state on sign-out, and ChatPage never auto-activates stored rooms', async () => {
+  const storeData = new Map<string, string>([
+    ['roomId', 'stale-room-a'],
+    ['sb-project-auth-token', 'keep-supabase-session-until-signout'],
+  ]);
+  const mockStorage = {
+    removeItem(key: string) { storeData.delete(key); },
+  };
+
+  clearRoomScopedStorage(mockStorage as any);
+  assert.equal(storeData.has('roomId'), false);
+  assert.equal(storeData.get('sb-project-auth-token'), 'keep-supabase-session-until-signout');
+
+  storeData.set('roomId', 'room-a');
+  const emitted: Array<{ event: string; payload: any }> = [];
+  let disconnected = false;
+  let signedOut = false;
+  let navigatedTo: string | null = null;
+  let workspaceReset = false;
+  let chatReset = false;
+  let activeRoom = 'room-a';
+  let roomInput = 'room-a';
+  let roomRole: string | null = 'owner';
+  let messages = [{ id: 'm1', text: 'hello' }];
+  let socketInstance: any = { id: 's1' };
+  const activeRoomRef = { current: 'room-a' };
+  const socketRef: any = {
+    current: {
+      emit(event: string, payload: any) { emitted.push({ event, payload }); },
+      disconnect() { disconnected = true; },
+    },
+  };
+
+  await performSignOut({
+    socket: socketRef.current,
+    socketRef,
+    setSocketInstance: (v: any) => { socketInstance = v; },
+    activeRoomRef,
+    resetUiState: () => resetRoomUiState({
+      socket: socketRef.current,
+      activeRoomRef,
+      setActiveRoom: (v: string) => { activeRoom = v; },
+      setRoomInput: (v: string) => { roomInput = v; },
+      setRoomRole: (v: string | null) => { roomRole = v; },
+      setRoomJoinFeedback: () => {},
+      setInviteFeedback: () => {},
+      setMessages: (v: any[]) => { messages = v; },
+      setMessageError: () => {},
+      resetTaskWorkspace: () => { workspaceReset = true; },
+      resetChatState: () => { chatReset = true; },
+      storage: mockStorage as any,
+    }),
+    signOut: async () => { signedOut = true; },
+    navigate: (path: string) => { navigatedTo = path; },
+  });
+
+  assert.deepEqual(emitted, [{ event: 'leave-room', payload: 'room-a' }]);
+  assert.equal(disconnected, true);
+  assert.equal(socketInstance, null);
+  assert.equal(activeRoomRef.current, '');
+  assert.equal(activeRoom, '');
+  assert.equal(roomInput, '');
+  assert.equal(roomRole, null);
+  assert.deepEqual(messages, []);
+  assert.equal(workspaceReset, true);
+  assert.equal(chatReset, true);
+  assert.equal(storeData.has('roomId'), false);
+  assert.equal(storeData.has('sb-project-auth-token'), true);
+  assert.equal(signedOut, true);
+  assert.equal(navigatedTo, '/');
+
+  const chatPageSource = fs.readFileSync(new URL('../src/components/ChatPage.jsx', import.meta.url), 'utf8');
+  assert.equal(chatPageSource.includes('localStorage.getItem("roomId")'), false);
+  assert.equal(chatPageSource.includes("localStorage.getItem('roomId')"), false);
+  assert.equal(chatPageSource.includes("error.message?.includes('Failed to fetch')"), false);
+  assert.equal(chatPageSource.includes('action={logout}'), false);
 });
