@@ -1,3 +1,13 @@
+export function mergeDecisionUpdate(existing, decision) {
+  const key = decision.id || decision.decision_id;
+  const previousId = decision.supersedes_decision_id;
+  const decisions = { ...existing, [key]: decision };
+  if (previousId && existing[previousId]) {
+    decisions[previousId] = { ...existing[previousId], state: 'superseded' };
+  }
+  return decisions;
+}
+
 export function handleGetDecisionsResponse(
   response,
   { setDecisions, setDecisionsLoading, setDecisionsError }

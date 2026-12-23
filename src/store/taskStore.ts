@@ -3,6 +3,7 @@
 // Includes: task CRUD, notification state, panel visibility, optimistic updates.
 // Performance: All selectors are stable functions — no inline object creation.
 
+import { mergeDecisionUpdate } from './decisionActions.js';
 import { create } from 'zustand';
 import { Task, Document, Note, Decision } from '../types/models';
 
@@ -192,7 +193,7 @@ export const useTaskStore = create<any>((set: any, get: any) => ({
     const key = decision.id || decision.decision_id;
     if (!key) return;
     set((prev: any) => ({
-      decisions: { ...prev.decisions, [key]: decision }
+      decisions: mergeDecisionUpdate(prev.decisions, decision)
     }));
   },
 

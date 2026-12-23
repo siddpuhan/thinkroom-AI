@@ -16,6 +16,7 @@ import { useSupabase } from '../SupabaseProvider';
 import { API_BASE_URL } from '../../apiConfig';
 import { NotesSection } from './NotesSection';
 import { SourceEvidencePanel } from './SourceEvidencePanel';
+import { formatTaskDeadlineLabel } from '../../utils/deadlineFormat';
 import './AITaskWorkspace.css';
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -114,21 +115,8 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
 
   if (!task) return null;
 
-  const formatDeadline = (deadline) => {
-    if (!deadline) return null;
-    try {
-      const d = new Date(deadline);
-      const now = new Date();
-      const diffMs = d - now;
-      const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-      if (diffDays < 0) return `⚠ Overdue`;
-      if (diffDays === 0) return `⏰ Today`;
-      if (diffDays === 1) return `⏰ Tomorrow`;
-      return `📅 ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
-    } catch {
-      return null;
-    }
-  };
+  const formatDeadline = (deadline, deadlineTimezone) =>
+    formatTaskDeadlineLabel(deadline, deadlineTimezone);
 
   const handleStatusChange = (newStatus) => {
     submitTaskStatusUpdate({
@@ -194,7 +182,7 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
   const assignedName = task.assignedToName || task.assigned_to_name || task.assigned_to || null;
   const priorityClass = task.priority || 'medium';
   const isCompleted = task.status === 'completed';
-  const deadlineLabel = formatDeadline(task.deadline || task.deadline_date);
+  const deadlineLabel = formatDeadline(task.deadline || task.deadline_date, task.deadline_timezone);
 
   if (isEditing) {
     return (
@@ -416,9 +404,11 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
   const participants = Array.isArray(doc.participants) ? doc.participants : [];
   let details = {};
   try {
-    details = JSON.parse(doc.content || '{}');
+    const parsed = typeof doc.content === 'string' ? JSON.parse(doc.content) : doc.content;
+    details = { details: typeof parsed === 'string' ? parsed : parsed?.details || parsed?.content,
+      highlights: Array.isArray(parsed?.highlights) ? parsed.highlights : [] };
   } catch (_e) {
-    details = { content: doc.content };
+    details = { details: doc.content };
   }
 
   const category = doc.category || 'General Documentation';
@@ -432,7 +422,7 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
     if (!socket || !roomId) return;
     socket.emit('toggle_archive_document', {
       docId: doc.id,
-      isArchived: !doc.is_archived,
+      isArchived: !doc.archived,
       roomId
     });
     setShowDropdown(false);
@@ -468,7 +458,7 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
       {showDropdown && (
         <div className="ai-card-dropdown" onClick={(e) => e.stopPropagation()}>
           <button className="ai-dropdown-item" onClick={handleArchive}>
-            📦 {doc.is_archived ? 'Unarchive' : 'Archive'}
+            📦 {doc.archived ? 'Unarchive' : 'Archive'}
           </button>
           <button className="ai-dropdown-item delete" onClick={handleDelete}>
             🗑️ Delete
@@ -511,7 +501,7 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
               exit={{ height: 0, opacity: 0 }}
               className="ai-doc-collapsible-content"
             >
-              {details.details && (
+              {typeof details.details === 'string' && details.details && (
                 <div className="ai-doc-section" style={{ marginTop: '8px' }}>
                   <p className="ai-doc-text">{details.details}</p>
                 </div>
@@ -523,6 +513,9 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
                     {details.highlights.map((h, i) => <li key={i}>{h}</li>)}
                   </ul>
                 </div>
+              )}
+              {!details.details && !details.highlights?.length && !participants.length && (
+                <p className="ai-doc-text">No additional details available.</p>
               )}
               {participants.length > 0 && (
                 <div className="ai-doc-section" style={{ marginTop: '12px' }}>
@@ -797,7 +790,7 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
         <div className="ai-trash-empty-icon">📦</div>
         <p>Archive is empty.</p>
         <p style={{ fontSize: '0.72rem', color: 'rgba(148, 163, 184, 0.4)' }}>
-          Archived tasks, documents, and decisions will appear here.
+          Archived tasks, documents, and summaries will appear here.
         </p>
       </div>
     );
@@ -1329,16 +1322,17 @@ const AIReviewSection = memo(({ socket, roomId }) => {
             return (
               <div key={item.id} className="ai-task-card">
                 <div className="ai-task-card-top">
-                  <p className="ai-task-card-title">{item.category} extraction</p>
+                  <p className="ai-task-card-title">{item.category === 'Extraction' ? 'Chat message' : item.category} review</p>
                   <span
                     className="ai-task-priority"
                     style={{ color: meta.color, background: meta.bg, border: `1px solid ${meta.color}40` }}
                   >
-                    {meta.label}
+                    {item.reasonLabel === 'A matching note already exists in this room' ? 'Possible duplicate' : meta.label}
                   </span>
                 </div>
 
                 <p className="ai-task-card-description">{item.reasonLabel}</p>
+                {item.sourcePreview && <blockquote>{item.sourcePreview}</blockquote>}
 
                 <div className="ai-task-card-meta">
                   {timeLabel && <span className="ai-task-deadline">{timeLabel}</span>}
@@ -1471,6 +1465,7 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
         <button className={`ai-tab-btn ${activeTab === 'review' ? 'active' : ''}`} onClick={() => setActiveTab('review')}>
           🔍 Review{reviewTotal > 0 ? ` (${reviewTotal})` : ''}
         </button>
+        <button className={`ai-tab-btn ${activeTab === 'archive' ? 'active' : ''}`} onClick={() => setActiveTab('archive')}>Archive</button>
       </div>
 
       {/* Stats bar */}
@@ -1518,7 +1513,7 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
             <span className="ai-stat-label">Items Needing Review</span>
           </div>
         </div>
-      ) : (
+      ) : activeTab === 'archive' ? null : (
         <div className="ai-panel-stats">
           <div className="ai-stat-item" style={{ flex: 'none', width: '100%' }}>
             <span className="ai-stat-value">{totalDocs}</span>
@@ -1587,6 +1582,8 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
           <NotesSection socket={socket} roomId={roomId} />
         ) : activeTab === 'review' ? (
           <AIReviewSection socket={socket} roomId={roomId} />
+        ) : activeTab === 'archive' ? (
+          <AIArchiveSection socket={socket} roomId={roomId} />
         ) : (
           <AIDocumentSection type="all" socket={socket} roomId={roomId} />
         )}
@@ -1770,12 +1767,12 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
     setTasksError(null);
 
     // Fetch existing tasks, docs, and notes on mount
-    socket.emit('get_tasks', { roomId }, (tasks) => {
-      if (tasks && tasks.length > 0) {
-        setTasks(tasks);
-      } else {
-        setTasks([]);
+    socket.emit('get_tasks', { roomId }, (tasks, result) => {
+      if (result?.success === false) {
+        setTasksError(result.error || 'Failed to load tasks.');
+        return;
       }
+      setTasks(Array.isArray(tasks) ? tasks : []);
     });
     
     socket.emit('get_documents', { roomId }, (docs) => {
