@@ -157,7 +157,9 @@ async function runTests() {
       await dbClient.query("BEGIN");
       await dbClient.query("ROLLBACK");
       dbClient.release();
-    } catch (_err) {}
+    } catch (_err) {
+      // Ignore rollback errors in this negative test setup.
+    }
     const cursorAfterFail = await pool.query(`SELECT last_analyzed_message_id FROM room_ai_cursors WHERE room_id = $1`, [testRoom]);
     assert(cursorAfterFail.rows[0]?.last_analyzed_message_id !== undefined, "Cursor is NOT advanced when transaction fails");
 

@@ -2,15 +2,6 @@ import React from 'react';
 import { SupabaseProvider } from "../components/SupabaseProvider";
 import { createClient } from "../lib/supabase-server";
 
-import { Inter } from "next/font/google";
-
-const inter = Inter({
-  variable: "--font-inter",
-  subsets: ["latin"],
-  display: "swap",
-  weight: ["400", "500", "600", "700", "800", "900"],
-});
-
 import "./globals.css";
 import "../App.css";
 
@@ -29,7 +20,7 @@ export default async function RootLayout({
   const initialSession = user ? { user } : null;
 
   return (
-    <html lang="en" className={inter.variable} suppressHydrationWarning>
+    <html lang="en" suppressHydrationWarning>
       <body>
         <SupabaseProvider initialSession={initialSession}>
           {children}

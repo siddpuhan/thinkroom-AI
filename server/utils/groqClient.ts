@@ -8,6 +8,15 @@ if (!GROQ_API_KEY) {
 
 export const groq = GROQ_API_KEY ? new Groq({ apiKey: GROQ_API_KEY }) : null;
 
+export function sanitizeProviderErrorMessage(value: unknown): string {
+  const message = typeof value === "string" ? value : "Provider request failed";
+  return message
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(gsk|sk)-[A-Za-z0-9_-]{8,}/gi, "[REDACTED_API_KEY]")
+    .replace(/\b(authorization|api[-_ ]?key|x-api-key|access[-_ ]?token|refresh[-_ ]?token|cookie|set-cookie)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]")
+    .slice(0, 500);
+}
+
 /**
  * Executes a Groq API call function with exponential backoff retries and timeout.
  * @param apiCallFn - The async function to execute.
@@ -36,15 +45,22 @@ export async function withGroqRetry<T>(
       clearTimeout(timeoutId);
       
       const isAbort = error.name === "AbortError" || error.message?.includes("aborted");
+      const isIntentionalAbort = error.intentionalAbort === true || error.code === "REQUEST_SUPERSEDED";
       const statusCode = error.status || error.statusCode;
       const isRateLimit = statusCode === 429 || error.message?.toLowerCase().includes("rate limit") || error.message?.toLowerCase().includes("429");
       const isServerError = statusCode >= 500;
       const isNetworkError = !statusCode && !isAbort;
+      const normalizedMessage = error.message?.toLowerCase() || "";
+      const isStructuredOutputMismatch = statusCode === 400 && (
+        normalizedMessage.includes("does not match the expected schema") ||
+        normalizedMessage.includes("structured output") ||
+        normalizedMessage.includes("json schema")
+      );
       
-      const shouldRetry = (isRateLimit || isServerError || isNetworkError || isAbort) && attempt < maxRetries;
+      const shouldRetry = !isIntentionalAbort && (isRateLimit || isServerError || isNetworkError || isAbort || isStructuredOutputMismatch) && attempt < maxRetries;
       
       if (!shouldRetry) {
-        logger.error("GROQ-CLIENT", `Call failed after ${attempt} attempts. Error: ${error.message}`);
+        logger.error("GROQ-CLIENT", `Call failed after ${attempt} attempts. Error: ${sanitizeProviderErrorMessage(error.message)}`);
         throw error;
       }
       
@@ -67,7 +83,7 @@ export async function withGroqRetry<T>(
       } else if (isAbort) {
         logger.warn("GROQ-CLIENT", `Request timed out after ${timeoutMs}ms. Retrying in ${delay}ms...`);
       } else {
-        logger.warn("GROQ-CLIENT", `Attempt ${attempt} failed: ${error.message}. Retrying in ${delay}ms...`);
+        logger.warn("GROQ-CLIENT", `Attempt ${attempt} failed: ${sanitizeProviderErrorMessage(error.message)}. Retrying in ${delay}ms...`);
       }
       
       await new Promise((resolve) => setTimeout(resolve, delay));

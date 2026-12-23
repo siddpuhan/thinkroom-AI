@@ -9,7 +9,14 @@
 import React, { useEffect, useCallback, useMemo, useRef, useState, memo } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useTaskStore } from '../../store/taskStore';
+import { handleGetDecisionsResponse, submitDecisionStateUpdate } from '../../store/decisionActions';
+import { submitTaskStatusUpdate, submitTaskDetailsUpdate } from '../../store/taskActions';
+import { loadReviewItems, submitDismissReviewItem } from '../../store/reviewActions';
+import { useSupabase } from '../SupabaseProvider';
+import { API_BASE_URL } from '../../apiConfig';
 import { NotesSection } from './NotesSection';
+import { SourceEvidencePanel } from './SourceEvidencePanel';
+import { formatTaskDeadlineLabel } from '../../utils/deadlineFormat';
 import './AITaskWorkspace.css';
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -66,60 +73,87 @@ AIConfirmDeleteModal.displayName = 'AIConfirmDeleteModal';
 // AITaskCard — Individual task with status actions and delete menu
 // ─────────────────────────────────────────────────────────────────────────
 
+const formatDeadlineInput = (deadline, timezone) => {
+  if (!deadline) return '';
+  try {
+    const d = new Date(deadline);
+    if (Number.isNaN(d.getTime())) return '';
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone || 'UTC',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+  } catch {
+    return '';
+  }
+};
+
 const AITaskCard = memo(({ taskId, socket, roomId }) => {
   const task = useTaskStore(useCallback(state => state.tasks[taskId], [taskId]));
-  const optimisticUpdateStatus = useTaskStore(state => state.optimisticUpdateStatus);
+  const upsertTask = useTaskStore(state => state.upsertTask);
+  const setTasksError = useTaskStore(state => state.setTasksError);
+  const roomMembers = useTaskStore(state => state.roomMembers);
   const [showDropdown, setShowDropdown] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
+  const [pendingId, setPendingId] = useState(null);
   const [editTitle, setEditTitle] = useState('');
   const [editDescription, setEditDescription] = useState('');
+  const [editPriority, setEditPriority] = useState('medium');
+  const [editDeadline, setEditDeadline] = useState('');
+  const [editAssigneeUserId, setEditAssigneeUserId] = useState('');
 
   useEffect(() => {
-    if (task) {
+    if (task && !isEditing) {
       setEditTitle(task.title);
       setEditDescription(task.description || '');
+      setEditPriority(task.priority || 'medium');
+      setEditDeadline(formatDeadlineInput(task.deadline || task.deadline_date, task.deadline_timezone));
+      setEditAssigneeUserId(task.assigned_to_user_id || '');
     }
-  }, [task]);
+  }, [task, isEditing]);
 
   if (!task) return null;
 
-  const formatDeadline = (deadline) => {
-    if (!deadline) return null;
-    try {
-      const d = new Date(deadline);
-      const now = new Date();
-      const diffMs = d - now;
-      const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-      if (diffDays < 0) return `⚠ Overdue`;
-      if (diffDays === 0) return `⏰ Today`;
-      if (diffDays === 1) return `⏰ Tomorrow`;
-      return `📅 ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
-    } catch {
-      return null;
-    }
-  };
+  const formatDeadline = (deadline, deadlineTimezone) =>
+    formatTaskDeadlineLabel(deadline, deadlineTimezone);
 
   const handleStatusChange = (newStatus) => {
-    if (!socket || !roomId) return;
-    optimisticUpdateStatus(task.id, newStatus);
-    socket.emit('update_task_status', {
-      taskId: task.id,
-      status: newStatus,
+    submitTaskStatusUpdate({
+      socket,
       roomId,
-      actorId: 'user'
+      taskId: task.id,
+      nextStatus: newStatus,
+      pendingId,
+      setPendingId,
+      setTasksError,
+      upsertTask,
     });
   };
 
   const handleSaveEdit = (e) => {
     e.stopPropagation();
-    if (!socket || !roomId || !editTitle.trim()) return;
-    socket.emit('update_task', {
+    if (!editTitle.trim()) {
+      setTasksError('Task title cannot be empty.');
+      return;
+    }
+    submitTaskDetailsUpdate({
+      socket,
+      roomId,
       taskId: task.id,
-      title: editTitle.trim(),
-      description: editDescription.trim(),
-      roomId
+      updates: {
+        title: editTitle.trim(),
+        description: editDescription.trim(),
+        priority: editPriority,
+        deadline: editDeadline ? editDeadline : null,
+        assigneeUserId: editAssigneeUserId ? editAssigneeUserId : null,
+      },
+      pendingId,
+      setPendingId,
+      setTasksError,
+      upsertTask,
+      onSuccess: () => setIsEditing(false),
     });
-    setIsEditing(false);
   };
 
   const handleArchive = (e) => {
@@ -148,7 +182,7 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
   const assignedName = task.assignedToName || task.assigned_to_name || task.assigned_to || null;
   const priorityClass = task.priority || 'medium';
   const isCompleted = task.status === 'completed';
-  const deadlineLabel = formatDeadline(task.deadline);
+  const deadlineLabel = formatDeadline(task.deadline || task.deadline_date, task.deadline_timezone);
 
   if (isEditing) {
     return (
@@ -158,16 +192,59 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
           value={editTitle}
           onChange={(e) => setEditTitle(e.target.value)}
           placeholder="Task Title"
+          disabled={Boolean(pendingId)}
         />
         <textarea
           className="ai-edit-textarea"
           value={editDescription}
           onChange={(e) => setEditDescription(e.target.value)}
           placeholder="Task Description"
+          disabled={Boolean(pendingId)}
         />
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '6px' }}>
+          <select
+            className="ai-edit-input"
+            aria-label="Task priority"
+            value={editPriority}
+            onChange={(e) => setEditPriority(e.target.value)}
+            disabled={Boolean(pendingId)}
+            style={{ flex: '1 1 110px' }}
+          >
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="urgent">Urgent</option>
+          </select>
+          <input
+            type="date"
+            className="ai-edit-input"
+            aria-label="Task deadline"
+            value={editDeadline}
+            onChange={(e) => setEditDeadline(e.target.value)}
+            disabled={Boolean(pendingId)}
+            style={{ flex: '1 1 130px' }}
+          />
+          <select
+            className="ai-edit-input"
+            aria-label="Task assignee"
+            value={editAssigneeUserId}
+            onChange={(e) => setEditAssigneeUserId(e.target.value)}
+            disabled={Boolean(pendingId)}
+            style={{ flex: '1 1 150px' }}
+          >
+            <option value="">Unassigned</option>
+            {roomMembers.map((member) => (
+              <option key={member.userId} value={member.userId}>
+                {member.name || member.email || member.userId}
+              </option>
+            ))}
+          </select>
+        </div>
         <div className="ai-edit-actions">
-          <button className="ai-edit-btn cancel" onClick={() => setIsEditing(false)}>Cancel</button>
-          <button className="ai-edit-btn save" onClick={handleSaveEdit}>Save</button>
+          <button type="button" className="ai-edit-btn cancel" disabled={Boolean(pendingId)} onClick={() => setIsEditing(false)}>Cancel</button>
+          <button type="button" className="ai-edit-btn save" disabled={Boolean(pendingId)} onClick={handleSaveEdit}>
+            {pendingId ? 'Saving...' : 'Save'}
+          </button>
         </div>
       </div>
     );
@@ -214,26 +291,54 @@ const AITaskCard = memo(({ taskId, socket, roomId }) => {
 
       <div className="ai-task-card-meta">
         {assignedName && (
-          <span className="ai-task-assignee"><span>👤</span>{assignedName}</span>
+          <span className="ai-task-assignee">
+            <span>👤</span>{assignedName}
+            {task.assignment_verification === 'observed_participant' && <small> (observed participant)</small>}
+          </span>
         )}
         <span className={`ai-task-priority priority-${priorityClass}`}>{priorityClass}</span>
         {deadlineLabel && <span className="ai-task-deadline">{deadlineLabel}</span>}
       </div>
 
-      {!isCompleted && (
-        <div className="ai-task-actions">
-          {task.status === 'pending' && (
-            <button className="ai-task-action-btn start" onClick={() => handleStatusChange('in_progress')}>
-              ▶ Start
-            </button>
-          )}
-          {(task.status === 'pending' || task.status === 'in_progress') && (
-            <button className="ai-task-action-btn complete" onClick={() => handleStatusChange('completed')}>
+      <div className="ai-task-actions">
+        {task.status === 'pending' && (
+          <button type="button" className="ai-task-action-btn start" disabled={Boolean(pendingId)} onClick={() => handleStatusChange('in_progress')}>
+            ▶ Start
+          </button>
+        )}
+        {(task.status === 'pending' || task.status === 'in_progress') && (
+          <>
+            <button type="button" className="ai-task-action-btn complete" disabled={Boolean(pendingId)} onClick={() => handleStatusChange('completed')}>
               ✓ Done
             </button>
-          )}
-        </div>
-      )}
+            <button type="button" className="ai-task-action-btn" disabled={Boolean(pendingId)} onClick={() => handleStatusChange('blocked')}>
+              ⏸ Block
+            </button>
+          </>
+        )}
+        {task.status === 'blocked' && (
+          <button type="button" className="ai-task-action-btn start" disabled={Boolean(pendingId)} onClick={() => handleStatusChange('in_progress')}>
+            ▶ Resume
+          </button>
+        )}
+        {(task.status === 'pending' || task.status === 'in_progress' || task.status === 'blocked') && (
+          <button type="button" className="ai-task-action-btn" disabled={Boolean(pendingId)} onClick={() => handleStatusChange('cancelled')}>
+            ✕ Cancel
+          </button>
+        )}
+        {(task.status === 'cancelled' || task.status === 'completed') && (
+          <button type="button" className="ai-task-action-btn start" disabled={Boolean(pendingId)} onClick={() => handleStatusChange('pending')}>
+            ↻ Reopen
+          </button>
+        )}
+      </div>
+
+      <SourceEvidencePanel
+        itemType="task"
+        itemId={task.id}
+        socket={socket}
+        roomId={roomId}
+      />
     </motion.div>
   );
 });
@@ -246,7 +351,9 @@ AITaskCard.displayName = 'AITaskCard';
 const SECTION_CONFIG = {
   pending:     { label: '🔵 Pending',     color: '#60a5fa' },
   in_progress: { label: '🟡 In Progress', color: '#fbbf24' },
+  blocked:     { label: '🟠 Blocked',     color: '#fb923c' },
   completed:   { label: '✅ Completed',   color: '#4ade80' },
+  cancelled:   { label: '⚫ Cancelled',   color: '#94a3b8' },
 };
 
 const AITaskSection = memo(({ status, socket, roomId }) => {
@@ -297,9 +404,11 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
   const participants = Array.isArray(doc.participants) ? doc.participants : [];
   let details = {};
   try {
-    details = JSON.parse(doc.content || '{}');
+    const parsed = typeof doc.content === 'string' ? JSON.parse(doc.content) : doc.content;
+    details = { details: typeof parsed === 'string' ? parsed : parsed?.details || parsed?.content,
+      highlights: Array.isArray(parsed?.highlights) ? parsed.highlights : [] };
   } catch (_e) {
-    details = { content: doc.content };
+    details = { details: doc.content };
   }
 
   const category = doc.category || 'General Documentation';
@@ -313,7 +422,7 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
     if (!socket || !roomId) return;
     socket.emit('toggle_archive_document', {
       docId: doc.id,
-      isArchived: !doc.is_archived,
+      isArchived: !doc.archived,
       roomId
     });
     setShowDropdown(false);
@@ -349,7 +458,7 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
       {showDropdown && (
         <div className="ai-card-dropdown" onClick={(e) => e.stopPropagation()}>
           <button className="ai-dropdown-item" onClick={handleArchive}>
-            📦 {doc.is_archived ? 'Unarchive' : 'Archive'}
+            📦 {doc.archived ? 'Unarchive' : 'Archive'}
           </button>
           <button className="ai-dropdown-item delete" onClick={handleDelete}>
             🗑️ Delete
@@ -392,7 +501,7 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
               exit={{ height: 0, opacity: 0 }}
               className="ai-doc-collapsible-content"
             >
-              {details.details && (
+              {typeof details.details === 'string' && details.details && (
                 <div className="ai-doc-section" style={{ marginTop: '8px' }}>
                   <p className="ai-doc-text">{details.details}</p>
                 </div>
@@ -404,6 +513,9 @@ const AIDocumentCard = memo(({ docId, socket, roomId }) => {
                     {details.highlights.map((h, i) => <li key={i}>{h}</li>)}
                   </ul>
                 </div>
+              )}
+              {!details.details && !details.highlights?.length && !participants.length && (
+                <p className="ai-doc-text">No additional details available.</p>
               )}
               {participants.length > 0 && (
                 <div className="ai-doc-section" style={{ marginTop: '12px' }}>
@@ -470,7 +582,6 @@ const TrashItemRow = memo(({ id, type, onRestore, onDeletePerm }) => {
       (state) => {
         if (type === 'task') return state.tasks[id]?.title;
         if (type === 'document') return state.documents[id]?.title;
-        if (type === 'decision') return state.decisions[id]?.title;
         if (type === 'summary') return state.summaries[id]?.title;
         return '';
       },
@@ -518,13 +629,6 @@ const AITrashSection = memo(({ socket, roomId, setConfirmDelete }) => {
     )
   );
 
-  const trashDecisionIdsStr = useTaskStore(
-    useCallback(
-      (state) => Object.values(state.decisions || {}).filter(d => d.is_deleted).map(d => d.decision_id).join(','),
-      []
-    )
-  );
-
   const trashSummaryIdsStr = useTaskStore(
     useCallback(
       (state) => Object.values(state.summaries || {}).filter(s => !!s.deleted_at).map(s => s.id).join(','),
@@ -534,7 +638,6 @@ const AITrashSection = memo(({ socket, roomId, setConfirmDelete }) => {
 
   const trashTaskIds = useMemo(() => (trashTaskIdsStr ? trashTaskIdsStr.split(',') : []), [trashTaskIdsStr]);
   const trashDocIds = useMemo(() => (trashDocIdsStr ? trashDocIdsStr.split(',') : []), [trashDocIdsStr]);
-  const trashDecisionIds = useMemo(() => (trashDecisionIdsStr ? trashDecisionIdsStr.split(',') : []), [trashDecisionIdsStr]);
   const trashSummaryIds = useMemo(() => (trashSummaryIdsStr ? trashSummaryIdsStr.split(',') : []), [trashSummaryIdsStr]);
 
   const handleRestore = useCallback((id, type) => {
@@ -544,14 +647,12 @@ const AITrashSection = memo(({ socket, roomId, setConfirmDelete }) => {
       socket.emit('restore_task', { taskId: id, roomId, actorId: 'user' });
     } else if (type === 'document') {
       socket.emit('restore_document', { docId: id, roomId });
-    } else if (type === 'decision') {
-      socket.emit('restore_decision', { decisionId: id, roomId });
     } else if (type === 'summary') {
       socket.emit('restore_summary', { summaryId: id, roomId });
     }
   }, [socket, roomId]);
 
-  const hasItems = trashTaskIds.length > 0 || trashDocIds.length > 0 || trashDecisionIds.length > 0 || trashSummaryIds.length > 0;
+  const hasItems = trashTaskIds.length > 0 || trashDocIds.length > 0 || trashSummaryIds.length > 0;
 
   if (!hasItems) {
     return (
@@ -589,17 +690,6 @@ const AITrashSection = memo(({ socket, roomId, setConfirmDelete }) => {
         </div>
       )}
 
-      {trashDecisionIds.length > 0 && (
-        <div style={{ marginBottom: '16px' }}>
-          <div className="ai-trash-header">🗑️ Decisions ({trashDecisionIds.length})</div>
-          <AnimatePresence>
-            {trashDecisionIds.map(id => (
-              <TrashItemRow key={id} id={id} type="decision" onRestore={handleRestore} onDeletePerm={setConfirmDelete} />
-            ))}
-          </AnimatePresence>
-        </div>
-      )}
-
       {trashSummaryIds.length > 0 && (
         <div style={{ marginBottom: '16px' }}>
           <div className="ai-trash-header">🗑️ Summaries ({trashSummaryIds.length})</div>
@@ -625,7 +715,6 @@ const ArchiveItemRow = memo(({ id, type, onUnarchive }) => {
       (state) => {
         if (type === 'task') return state.tasks[id]?.title;
         if (type === 'document') return state.documents[id]?.title;
-        if (type === 'decision') return state.decisions[id]?.title;
         if (type === 'summary') return state.summaries[id]?.title;
         return '';
       },
@@ -670,13 +759,6 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
     )
   );
 
-  const archivedDecisionIdsStr = useTaskStore(
-    useCallback(
-      (state) => Object.values(state.decisions || {}).filter(d => d.is_archived && !d.is_deleted).map(d => d.decision_id).join(','),
-      []
-    )
-  );
-
   const archivedSummaryIdsStr = useTaskStore(
     useCallback(
       (state) => Object.values(state.summaries || {}).filter(s => s.is_archived && !s.deleted_at).map(s => s.id).join(','),
@@ -686,7 +768,6 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
 
   const archivedTaskIds = useMemo(() => (archivedTaskIdsStr ? archivedTaskIdsStr.split(',') : []), [archivedTaskIdsStr]);
   const archivedDocIds = useMemo(() => (archivedDocIdsStr ? archivedDocIdsStr.split(',') : []), [archivedDocIdsStr]);
-  const archivedDecisionIds = useMemo(() => (archivedDecisionIdsStr ? archivedDecisionIdsStr.split(',') : []), [archivedDecisionIdsStr]);
   const archivedSummaryIds = useMemo(() => (archivedSummaryIdsStr ? archivedSummaryIdsStr.split(',') : []), [archivedSummaryIdsStr]);
 
   const handleUnarchive = useCallback((id, type) => {
@@ -696,14 +777,12 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
       socket.emit('toggle_archive_task', { taskId: id, isArchived: false, roomId, actorId: 'user' });
     } else if (type === 'document') {
       socket.emit('toggle_archive_document', { docId: id, isArchived: false, roomId });
-    } else if (type === 'decision') {
-      socket.emit('toggle_archive_decision', { decisionId: id, isArchived: false, roomId });
     } else if (type === 'summary') {
       socket.emit('toggle_archive_summary', { summaryId: id, isArchived: false, roomId });
     }
   }, [socket, roomId]);
 
-  const hasItems = archivedTaskIds.length > 0 || archivedDocIds.length > 0 || archivedDecisionIds.length > 0 || archivedSummaryIds.length > 0;
+  const hasItems = archivedTaskIds.length > 0 || archivedDocIds.length > 0 || archivedSummaryIds.length > 0;
 
   if (!hasItems) {
     return (
@@ -711,7 +790,7 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
         <div className="ai-trash-empty-icon">📦</div>
         <p>Archive is empty.</p>
         <p style={{ fontSize: '0.72rem', color: 'rgba(148, 163, 184, 0.4)' }}>
-          Archived tasks, documents, and decisions will appear here.
+          Archived tasks, documents, and summaries will appear here.
         </p>
       </div>
     );
@@ -736,17 +815,6 @@ const AIArchiveSection = memo(({ socket, roomId }) => {
           <AnimatePresence>
             {archivedDocIds.map(id => (
               <ArchiveItemRow key={id} id={id} type="document" onUnarchive={handleUnarchive} />
-            ))}
-          </AnimatePresence>
-        </div>
-      )}
-
-      {archivedDecisionIds.length > 0 && (
-        <div style={{ marginBottom: '16px' }}>
-          <div className="ai-trash-header" style={{ color: '#94a3b8' }}>📦 Archived Decisions ({archivedDecisionIds.length})</div>
-          <AnimatePresence>
-            {archivedDecisionIds.map(id => (
-              <ArchiveItemRow key={id} id={id} type="decision" onUnarchive={handleUnarchive} />
             ))}
           </AnimatePresence>
         </div>
@@ -971,6 +1039,343 @@ const AISummarySection = memo(({ socket, roomId }) => {
 AISummarySection.displayName = 'AISummarySection';
 
 // ─────────────────────────────────────────────────────────────────────────
+// AIDecisionCard & AIDecisionSection — Review and confirm/reject decisions
+// ─────────────────────────────────────────────────────────────────────────
+
+const DECISION_STATE_META = {
+  proposed: { label: 'Proposed', color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.14)' },
+  confirmed: { label: 'Confirmed', color: '#4ade80', bg: 'rgba(74, 222, 128, 0.14)' },
+  rejected: { label: 'Rejected', color: '#f87171', bg: 'rgba(248, 113, 113, 0.14)' },
+  superseded: { label: 'Superseded', color: '#94a3b8', bg: 'rgba(148, 163, 184, 0.14)' },
+};
+
+const formatDecisionDate = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+};
+
+const AIDecisionCard = memo(({ decision, isPending, onUpdateState, socket, roomId }) => {
+  const meta = DECISION_STATE_META[decision.state] || DECISION_STATE_META.proposed;
+  const decidedLabel = formatDecisionDate(decision.decided_at);
+  const createdLabel = formatDecisionDate(decision.created_at || decision.updated_at);
+  const decisionId = decision.id || decision.decision_id;
+
+  return (
+    <motion.div
+      layout
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -8 }}
+      className="ai-task-card"
+    >
+      <div className="ai-task-card-top">
+        <p className="ai-task-card-title">{decision.title}</p>
+        <span
+          className="ai-task-priority"
+          style={{ color: meta.color, background: meta.bg, border: `1px solid ${meta.color}40` }}
+        >
+          {meta.label}
+        </span>
+      </div>
+
+      {decision.description && (
+        <p className="ai-task-card-description">{decision.description}</p>
+      )}
+
+      <div className="ai-task-card-meta">
+        {createdLabel && <span className="ai-task-deadline">Created {createdLabel}</span>}
+        {decidedLabel && <span className="ai-task-deadline">Decided {decidedLabel}</span>}
+        {decision.supersedes_decision_id && (
+          <span className="ai-task-deadline">Supersedes prior decision</span>
+        )}
+      </div>
+
+      {decision.state === 'proposed' && (
+        <div className="ai-task-actions">
+          <button
+            type="button"
+            className="ai-task-action-btn complete"
+            disabled={isPending}
+            onClick={() => onUpdateState(decisionId, 'confirmed')}
+          >
+            {isPending ? 'Saving...' : '✓ Confirm'}
+          </button>
+          <button
+            type="button"
+            className="ai-task-action-btn"
+            style={{ color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.35)' }}
+            disabled={isPending}
+            onClick={() => onUpdateState(decisionId, 'rejected')}
+          >
+            ✕ Reject
+          </button>
+        </div>
+      )}
+
+      <SourceEvidencePanel
+        itemType="decision"
+        itemId={decisionId}
+        socket={socket}
+        roomId={roomId}
+      />
+    </motion.div>
+  );
+});
+AIDecisionCard.displayName = 'AIDecisionCard';
+
+const AIDecisionSection = memo(({ socket, roomId }) => {
+  const decisionsMap = useTaskStore(state => state.decisions);
+  const decisionsLoading = useTaskStore(state => state.decisionsLoading);
+  const decisionsError = useTaskStore(state => state.decisionsError);
+  const upsertDecision = useTaskStore(state => state.upsertDecision);
+  const setDecisionsError = useTaskStore(state => state.setDecisionsError);
+  const [pendingId, setPendingId] = useState(null);
+
+  const decisions = useMemo(() => {
+    const order = { proposed: 0, confirmed: 1, rejected: 2, superseded: 3 };
+    return Object.values(decisionsMap || {}).sort((a, b) => {
+      const stateDiff = (order[a.state] ?? 9) - (order[b.state] ?? 9);
+      if (stateDiff !== 0) return stateDiff;
+      return new Date(b.updated_at || b.created_at || 0).getTime() - new Date(a.updated_at || a.created_at || 0).getTime();
+    });
+  }, [decisionsMap]);
+
+  const handleUpdateState = useCallback((decisionId, nextState) => {
+    submitDecisionStateUpdate({
+      socket,
+      roomId,
+      decisionId,
+      nextState,
+      currentDecision: decisionsMap?.[decisionId],
+      pendingId,
+      setPendingId,
+      setDecisionsError,
+      upsertDecision,
+    });
+  }, [socket, roomId, pendingId, decisionsMap, upsertDecision, setDecisionsError]);
+
+  if (decisionsLoading) {
+    return (
+      <div className="ai-section-loading-inline">
+        <span className="ai-inline-spinner" />
+        <span>Loading decisions...</span>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {decisionsError && (
+        <div
+          role="alert"
+          style={{
+            marginBottom: '12px',
+            padding: '8px 10px',
+            borderRadius: '8px',
+            background: 'rgba(248, 113, 113, 0.14)',
+            border: '1px solid rgba(248, 113, 113, 0.35)',
+            color: '#fca5a5',
+            fontSize: '0.78rem',
+          }}
+        >
+          {decisionsError}
+        </div>
+      )}
+
+      {decisions.length === 0 && !decisionsError ? (
+        <div className="ai-panel-empty">
+          <div className="ai-panel-empty-icon">⚖️</div>
+          <p>No decisions recorded in this room yet.</p>
+        </div>
+      ) : (
+        <AnimatePresence>
+          {decisions.map((decision) => {
+            const id = decision.id || decision.decision_id;
+            return (
+              <AIDecisionCard
+                key={id}
+                decision={decision}
+                isPending={pendingId === id}
+                onUpdateState={handleUpdateState}
+                socket={socket}
+                roomId={roomId}
+              />
+            );
+          })}
+        </AnimatePresence>
+      )}
+    </div>
+  );
+});
+AIDecisionSection.displayName = 'AIDecisionSection';
+
+const REVIEW_DISPOSITION_META = {
+  needs_review: { label: 'Needs Review', color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.14)' },
+  awaiting_context: { label: 'Awaiting Context', color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.14)' },
+  failed_validation: { label: 'Validation Failed', color: '#f87171', bg: 'rgba(248, 113, 113, 0.14)' },
+};
+
+const AIReviewSection = memo(({ socket, roomId }) => {
+  const reviewItems = useTaskStore(state => state.reviewItems);
+  const reviewTotal = useTaskStore(state => state.reviewTotal);
+  const reviewHasMore = useTaskStore(state => state.reviewHasMore);
+  const reviewLoading = useTaskStore(state => state.reviewLoading);
+  const reviewError = useTaskStore(state => state.reviewError);
+  const setReviewItems = useTaskStore(state => state.setReviewItems);
+  const setReviewLoading = useTaskStore(state => state.setReviewLoading);
+  const setReviewError = useTaskStore(state => state.setReviewError);
+  const removeReviewItem = useTaskStore(state => state.removeReviewItem);
+  const [pendingId, setPendingId] = useState(null);
+
+  const handleReload = useCallback(() => {
+    loadReviewItems({
+      socket,
+      roomId,
+      limit: 10,
+      offset: 0,
+      append: false,
+      setReviewItems,
+      setReviewLoading,
+      setReviewError,
+    });
+  }, [socket, roomId, setReviewItems, setReviewLoading, setReviewError]);
+
+  const handleLoadMore = useCallback(() => {
+    if (reviewLoading || !reviewHasMore) return;
+    loadReviewItems({
+      socket,
+      roomId,
+      limit: 10,
+      offset: reviewItems.length,
+      append: true,
+      setReviewItems,
+      setReviewLoading,
+      setReviewError,
+    });
+  }, [socket, roomId, reviewLoading, reviewHasMore, reviewItems.length, setReviewItems, setReviewLoading, setReviewError]);
+
+  const handleDismiss = useCallback((reviewItemId) => {
+    submitDismissReviewItem({
+      socket,
+      roomId,
+      reviewItemId,
+      pendingId,
+      setPendingId,
+      setReviewError,
+      removeReviewItem,
+    });
+  }, [socket, roomId, pendingId, setReviewError, removeReviewItem]);
+
+  if (reviewLoading && reviewItems.length === 0) {
+    return (
+      <div className="ai-section-loading-inline">
+        <span className="ai-inline-spinner" />
+        <span>Loading review items...</span>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {reviewError && (
+        <div
+          role="alert"
+          style={{
+            marginBottom: '12px',
+            padding: '8px 10px',
+            borderRadius: '8px',
+            background: 'rgba(248, 113, 113, 0.14)',
+            border: '1px solid rgba(248, 113, 113, 0.35)',
+            color: '#fca5a5',
+            fontSize: '0.78rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+          }}
+        >
+          <span>{reviewError}</span>
+          <button type="button" className="ai-task-action-btn" onClick={handleReload}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {reviewItems.length === 0 && !reviewError ? (
+        <div className="ai-panel-empty">
+          <div className="ai-panel-empty-icon">✅</div>
+          <p>No extraction items needing review in this room.</p>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          {reviewItems.map((item) => {
+            const meta = REVIEW_DISPOSITION_META[item.disposition] || REVIEW_DISPOSITION_META.needs_review;
+            const timeLabel = formatDecisionDate(item.timestamp);
+            const isPending = pendingId === item.id;
+            return (
+              <div key={item.id} className="ai-task-card">
+                <div className="ai-task-card-top">
+                  <p className="ai-task-card-title">{item.category === 'Extraction' ? 'Chat message' : item.category} review</p>
+                  <span
+                    className="ai-task-priority"
+                    style={{ color: meta.color, background: meta.bg, border: `1px solid ${meta.color}40` }}
+                  >
+                    {item.reasonLabel === 'A matching note already exists in this room' ? 'Possible duplicate' : meta.label}
+                  </span>
+                </div>
+
+                <p className="ai-task-card-description">{item.reasonLabel}</p>
+                {item.sourcePreview && <blockquote>{item.sourcePreview}</blockquote>}
+
+                <div className="ai-task-card-meta">
+                  {timeLabel && <span className="ai-task-deadline">{timeLabel}</span>}
+                  {typeof item.confidence === 'number' && (
+                    <span className="ai-task-deadline">
+                      Confidence {Math.round(item.confidence * 100)}%
+                    </span>
+                  )}
+                </div>
+
+                <div className="ai-task-actions">
+                  <button
+                    type="button"
+                    className="ai-task-action-btn"
+                    disabled={Boolean(pendingId)}
+                    onClick={() => handleDismiss(item.id)}
+                  >
+                    {isPending ? 'Dismissing...' : 'Dismiss'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+
+          {reviewHasMore && (
+            <button
+              type="button"
+              className="ai-task-action-btn"
+              disabled={reviewLoading}
+              onClick={handleLoadMore}
+              style={{ alignSelf: 'center', marginTop: '4px' }}
+            >
+              {reviewLoading ? 'Loading...' : `Load more (${reviewItems.length} of ${reviewTotal})`}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+AIReviewSection.displayName = 'AIReviewSection';
+
+// ─────────────────────────────────────────────────────────────────────────
 // AITaskPanel — The slide-in workspace panel with Tabs
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -981,6 +1386,9 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
   const tasks = useTaskStore(state => state.tasks);
   const notes = useTaskStore(state => state.notes);
   const documents = useTaskStore(state => state.documents);
+  const decisions = useTaskStore(state => state.decisions);
+  const reviewTotal = useTaskStore(state => state.reviewTotal);
+  const tasksError = useTaskStore(state => state.tasksError);
   const isGeneratingTask = useTaskStore(state => state.isGeneratingTask);
   const inactivityTimer = useRef(null);
 
@@ -992,6 +1400,10 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
   const completedCount = Object.values(tasks).filter(t => t.status === 'completed' && !t.is_deleted && !t.is_archived).length;
   const totalDocs = Object.values(documents).filter(d => !d.deleted_at && !d.archived).length;
   const totalNotes = Object.values(notes).filter(n => !n.deleted_at && !n.archived_at).length;
+  const decisionValues = Object.values(decisions || {});
+  const totalDecisions = decisionValues.length;
+  const proposedDecisionsCount = decisionValues.filter(d => d.state === 'proposed').length;
+  const confirmedDecisionsCount = decisionValues.filter(d => d.state === 'confirmed').length;
 
   const resetInactivityTimer = useCallback(() => {
     clearTimeout(inactivityTimer.current);
@@ -1041,12 +1453,19 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
         <button className={`ai-tab-btn ${activeTab === 'tasks' ? 'active' : ''}`} onClick={() => setActiveTab('tasks')}>
           📋 Tasks
         </button>
+        <button className={`ai-tab-btn ${activeTab === 'decisions' ? 'active' : ''}`} onClick={() => setActiveTab('decisions')}>
+          ⚖️ Decisions
+        </button>
         <button className={`ai-tab-btn ${activeTab === 'notes' ? 'active' : ''}`} onClick={() => setActiveTab('notes')}>
           📝 Notes
         </button>
         <button className={`ai-tab-btn ${activeTab === 'docs' ? 'active' : ''}`} onClick={() => setActiveTab('docs')}>
           📄 Documents
         </button>
+        <button className={`ai-tab-btn ${activeTab === 'review' ? 'active' : ''}`} onClick={() => setActiveTab('review')}>
+          🔍 Review{reviewTotal > 0 ? ` (${reviewTotal})` : ''}
+        </button>
+        <button className={`ai-tab-btn ${activeTab === 'archive' ? 'active' : ''}`} onClick={() => setActiveTab('archive')}>Archive</button>
       </div>
 
       {/* Stats bar */}
@@ -1065,6 +1484,21 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
             <span className="ai-stat-label">Done</span>
           </div>
         </div>
+      ) : activeTab === 'decisions' ? (
+        <div className="ai-panel-stats">
+          <div className="ai-stat-item">
+            <span className="ai-stat-value">{totalDecisions}</span>
+            <span className="ai-stat-label">Total</span>
+          </div>
+          <div className="ai-stat-item">
+            <span className="ai-stat-value" style={{ color: '#fbbf24' }}>{proposedDecisionsCount}</span>
+            <span className="ai-stat-label">Proposed</span>
+          </div>
+          <div className="ai-stat-item">
+            <span className="ai-stat-value" style={{ color: '#4ade80' }}>{confirmedDecisionsCount}</span>
+            <span className="ai-stat-label">Confirmed</span>
+          </div>
+        </div>
       ) : activeTab === 'notes' ? (
         <div className="ai-panel-stats" style={{ background: 'rgba(34, 197, 94, 0.05)', borderColor: 'rgba(34, 197, 94, 0.15)' }}>
           <div className="ai-stat-item" style={{ flex: 'none', width: '100%', background: 'transparent', border: 'none' }}>
@@ -1072,7 +1506,14 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
             <span className="ai-stat-label" style={{ color: '#94a3b8' }}>{totalNotes} active note{totalNotes === 1 ? '' : 's'} captured from chat</span>
           </div>
         </div>
-      ) : (
+      ) : activeTab === 'review' ? (
+        <div className="ai-panel-stats">
+          <div className="ai-stat-item" style={{ flex: 'none', width: '100%' }}>
+            <span className="ai-stat-value" style={{ color: '#fbbf24' }}>{reviewTotal}</span>
+            <span className="ai-stat-label">Items Needing Review</span>
+          </div>
+        </div>
+      ) : activeTab === 'archive' ? null : (
         <div className="ai-panel-stats">
           <div className="ai-stat-item" style={{ flex: 'none', width: '100%' }}>
             <span className="ai-stat-value">{totalDocs}</span>
@@ -1098,6 +1539,22 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
       <div className="ai-panel-content">
         {activeTab === 'tasks' ? (
           <>
+            {tasksError && (
+              <div
+                role="alert"
+                style={{
+                  marginBottom: '12px',
+                  padding: '8px 10px',
+                  borderRadius: '8px',
+                  background: 'rgba(248, 113, 113, 0.14)',
+                  border: '1px solid rgba(248, 113, 113, 0.35)',
+                  color: '#fca5a5',
+                  fontSize: '0.78rem',
+                }}
+              >
+                {tasksError}
+              </div>
+            )}
             {isGeneratingTask && (
               <div className="ai-section-loading-inline">
                 <span className="ai-inline-spinner" />
@@ -1113,12 +1570,20 @@ const AITaskPanel = memo(({ socket, roomId, setConfirmDelete }) => {
               <>
                 <AITaskSection status="pending"     socket={socket} roomId={roomId} />
                 <AITaskSection status="in_progress" socket={socket} roomId={roomId} />
+                <AITaskSection status="blocked"     socket={socket} roomId={roomId} />
                 <AITaskSection status="completed"   socket={socket} roomId={roomId} />
+                <AITaskSection status="cancelled"   socket={socket} roomId={roomId} />
               </>
             )}
           </>
+        ) : activeTab === 'decisions' ? (
+          <AIDecisionSection socket={socket} roomId={roomId} />
         ) : activeTab === 'notes' ? (
           <NotesSection socket={socket} roomId={roomId} />
+        ) : activeTab === 'review' ? (
+          <AIReviewSection socket={socket} roomId={roomId} />
+        ) : activeTab === 'archive' ? (
+          <AIArchiveSection socket={socket} roomId={roomId} />
         ) : (
           <AIDocumentSection type="all" socket={socket} roomId={roomId} />
         )}
@@ -1222,6 +1687,7 @@ AINotificationChip.displayName = 'AINotificationChip';
 // ─────────────────────────────────────────────────────────────────────────
 
 export const AITaskWorkspace = memo(({ socket, roomId }) => {
+  const { supabase } = useSupabase();
   const openPanel  = useTaskStore(state => state.openPanel);
   const closePanel = useTaskStore(state => state.closePanel);
   const dismissNotification = useTaskStore(state => state.dismissNotification);
@@ -1238,6 +1704,8 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
   const [confirmDelete, setConfirmDelete] = useState(null);
 
   const setTasks = useTaskStore(state => state.setTasks);
+  const setTasksError = useTaskStore(state => state.setTasksError);
+  const setRoomMembers = useTaskStore(state => state.setRoomMembers);
   const setDocuments = useTaskStore(state => state.setDocuments);
   const setNotes = useTaskStore(state => state.setNotes);
   const upsertTask = useTaskStore(state => state.upsertTask);
@@ -1247,6 +1715,14 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
   const upsertNote = useTaskStore(state => state.upsertNote);
   const removeNote = useTaskStore(state => state.removeNote);
   const upsertSummary = useTaskStore(state => state.upsertSummary);
+  const setDecisions = useTaskStore(state => state.setDecisions);
+  const setDecisionsLoading = useTaskStore(state => state.setDecisionsLoading);
+  const setDecisionsError = useTaskStore(state => state.setDecisionsError);
+  const upsertDecision = useTaskStore(state => state.upsertDecision);
+  const setReviewItems = useTaskStore(state => state.setReviewItems);
+  const setReviewLoading = useTaskStore(state => state.setReviewLoading);
+  const setReviewError = useTaskStore(state => state.setReviewError);
+  const removeReviewItem = useTaskStore(state => state.removeReviewItem);
   const setGeneratingTask = useTaskStore(state => state.setGeneratingTask);
 
   // Handle permanent hard deletion of items confirmed by user
@@ -1259,23 +1735,44 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
       socket.emit('hard_delete_task', { taskId: id, roomId });
     } else if (type === 'document') {
       socket.emit('hard_delete_document', { docId: id, roomId });
-    } else if (type === 'decision') {
-      socket.emit('hard_delete_decision', { decisionId: id, roomId });
     }
     setConfirmDelete(null);
   }, [confirmDelete, socket, roomId]);
 
+  useEffect(() => {
+    if (!roomId || !supabase) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        const token = session?.access_token ?? null;
+        if (!token) return;
+        const res = await fetch(`${API_BASE_URL}/api/rooms/${encodeURIComponent(roomId)}/members`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!cancelled && res.ok && payload?.success && Array.isArray(payload.data)) {
+          setRoomMembers(payload.data);
+        }
+      } catch {
+        // Non-fatal: assignee dropdown falls back to Unassigned if members cannot be fetched.
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [roomId, supabase, setRoomMembers]);
+
   // ── Socket bindings ──────────────────────────────────────
   useEffect(() => {
     if (!socket || !roomId) return;
+    setTasksError(null);
 
     // Fetch existing tasks, docs, and notes on mount
-    socket.emit('get_tasks', { roomId }, (tasks) => {
-      if (tasks && tasks.length > 0) {
-        setTasks(tasks);
-      } else {
-        setTasks([]);
+    socket.emit('get_tasks', { roomId }, (tasks, result) => {
+      if (result?.success === false) {
+        setTasksError(result.error || 'Failed to load tasks.');
+        return;
       }
+      setTasks(Array.isArray(tasks) ? tasks : []);
     });
     
     socket.emit('get_documents', { roomId }, (docs) => {
@@ -1292,6 +1789,32 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
       } else {
         setNotes([]);
       }
+    });
+    setDecisionsLoading(true);
+    setDecisionsError(null);
+    let decisionsSettled = false;
+    const decisionsLoadTimeout = setTimeout(() => {
+      if (decisionsSettled) return;
+      decisionsSettled = true;
+      setDecisionsLoading(false);
+      setDecisionsError('Timed out loading decisions.');
+    }, 10000);
+    socket.emit('get_decisions', { roomId }, (response) => {
+      if (decisionsSettled) return;
+      decisionsSettled = true;
+      clearTimeout(decisionsLoadTimeout);
+      handleGetDecisionsResponse(response, { setDecisions, setDecisionsLoading, setDecisionsError });
+    });
+
+    const cancelReviewLoad = loadReviewItems({
+      socket,
+      roomId,
+      limit: 10,
+      offset: 0,
+      append: false,
+      setReviewItems,
+      setReviewLoading,
+      setReviewError,
     });
 
     // Realtime message/AI pipeline event listeners
@@ -1352,6 +1875,10 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
         });
       }
     };
+    const handleDecisionChanged = (decision) => upsertDecision(decision);
+    const handleReviewItemDismissed = ({ reviewItemId }) => {
+      if (reviewItemId) removeReviewItem(reviewItemId);
+    };
 
     socket.on('task_created', handleTaskCreated);
     socket.on('task_updated', handleTaskUpdated);
@@ -1365,6 +1892,9 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
     socket.on('note_updated', handleNoteUpdated);
     socket.on('note_deleted', handleNoteDeleted);
     socket.on('summary_updated', handleSummaryUpdated);
+    socket.on('decision_created', handleDecisionChanged);
+    socket.on('decision_updated', handleDecisionChanged);
+    socket.on('review_item_dismissed', handleReviewItemDismissed);
 
     // AI processing indicators (server emits these around Gemini calls)
     const handleTaskGenerationStatus = ({ status }) => {
@@ -1389,11 +1919,16 @@ export const AITaskWorkspace = memo(({ socket, roomId }) => {
       socket.off('note_updated', handleNoteUpdated);
       socket.off('note_deleted', handleNoteDeleted);
       socket.off('summary_updated', handleSummaryUpdated);
+      socket.off('decision_created', handleDecisionChanged);
+      socket.off('decision_updated', handleDecisionChanged);
+      socket.off('review_item_dismissed', handleReviewItemDismissed);
 
       socket.off('task_generation_status', handleTaskGenerationStatus);
       socket.off('decision_analysis_status', handleDecisionAnalysisStatus);
+      clearTimeout(decisionsLoadTimeout);
+      cancelReviewLoad();
     };
-  }, [socket, roomId, setTasks, setDocuments, setNotes, upsertTask, removeTask, upsertDocument, removeDocument, upsertNote, removeNote, upsertSummary, setGeneratingTask]);
+  }, [socket, roomId, setTasks, setTasksError, setDocuments, setNotes, setDecisions, setDecisionsLoading, setDecisionsError, setReviewItems, setReviewLoading, setReviewError, removeReviewItem, upsertTask, removeTask, upsertDocument, removeDocument, upsertNote, removeNote, upsertSummary, upsertDecision, setGeneratingTask]);
 
   // ── Reset state on room change ───────────────────────────
   useEffect(() => {

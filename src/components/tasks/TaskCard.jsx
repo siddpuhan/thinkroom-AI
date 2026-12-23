@@ -25,7 +25,10 @@ export const TaskCard = React.memo(({ task }) => {
       <div className="task-card-footer">
         <div>
           {task.assigned_to ? (
-            <span className="task-assignee">@{task.assigned_to}</span>
+            <span className="task-assignee">
+              @{task.assigned_to}
+              {task.assignment_verification === 'observed_participant' && ' (observed participant)'}
+            </span>
           ) : (
             <span className="task-unassigned">Unassigned</span>
           )}

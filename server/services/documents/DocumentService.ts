@@ -20,6 +20,9 @@ export class DocumentService {
         [docId, messageId]
       );
     } catch (err: any) {
+      if (client) {
+        throw err;
+      }
       console.warn(`[DOC SERVICE] Provenance record failed (non-fatal):`, err.message);
     }
   }
@@ -152,7 +155,7 @@ export class DocumentService {
     return { document: newDoc, action: 'created' as const };
   }
 
-  static async update(docId: string, updates: Record<string, any>, client?: any) {
+  static async update(docId: string, updates: Record<string, any>, roomId: string, client?: any) {
     const db = client || getDB();
     const fields: string[] = [];
     const values: any[] = [];
@@ -169,14 +172,15 @@ export class DocumentService {
     if (fields.length === 0) return null;
 
     fields.push(`updated_at = CURRENT_TIMESTAMP`);
-    values.push(docId);
+    values.push(docId, roomId);
 
     const result = await db.query(`
       UPDATE documents SET ${fields.join(', ')}
-      WHERE id = $${queryIndex}
+      WHERE id = $${queryIndex} AND room_id = $${queryIndex + 1}
       RETURNING *
     `, values);
 
+    if (result.rows.length === 0) throw new Error(`Document ${docId} not found in room ${roomId}`);
     return result.rows[0];
   }
 
@@ -189,43 +193,43 @@ export class DocumentService {
     return result.rows;
   }
 
-  static async softDelete(docId: string, client?: any) {
+  static async softDelete(docId: string, roomId: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(`
       UPDATE documents SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $1 RETURNING *
-    `, [docId]);
+      WHERE id = $1 AND room_id = $2 RETURNING *
+    `, [docId, roomId]);
 
-    if (result.rows.length === 0) throw new Error(`Document ${docId} not found`);
+    if (result.rows.length === 0) throw new Error(`Document ${docId} not found in room ${roomId}`);
     return result.rows[0];
   }
 
-  static async restore(docId: string, client?: any) {
+  static async restore(docId: string, roomId: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(`
       UPDATE documents SET deleted_at = NULL, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $1 RETURNING *
-    `, [docId]);
+      WHERE id = $1 AND room_id = $2 RETURNING *
+    `, [docId, roomId]);
 
-    if (result.rows.length === 0) throw new Error(`Document ${docId} not found`);
+    if (result.rows.length === 0) throw new Error(`Document ${docId} not found in room ${roomId}`);
     return result.rows[0];
   }
 
-  static async hardDelete(docId: string, client?: any) {
+  static async hardDelete(docId: string, roomId: string, client?: any) {
     const db = client || getDB();
-    const result = await db.query(`DELETE FROM documents WHERE id = $1 RETURNING *`, [docId]);
-    if (result.rows.length === 0) throw new Error(`Document ${docId} not found`);
+    const result = await db.query(`DELETE FROM documents WHERE id = $1 AND room_id = $2 RETURNING *`, [docId, roomId]);
+    if (result.rows.length === 0) throw new Error(`Document ${docId} not found in room ${roomId}`);
     return result.rows[0];
   }
 
-  static async toggleArchive(docId: string, archived: boolean, client?: any) {
+  static async toggleArchive(docId: string, archived: boolean, roomId: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(`
       UPDATE documents SET archived = $1, updated_at = CURRENT_TIMESTAMP
-      WHERE id = $2 RETURNING *
-    `, [archived, docId]);
+      WHERE id = $2 AND room_id = $3 RETURNING *
+    `, [archived, docId, roomId]);
 
-    if (result.rows.length === 0) throw new Error(`Document ${docId} not found`);
+    if (result.rows.length === 0) throw new Error(`Document ${docId} not found in room ${roomId}`);
     return result.rows[0];
   }
 }

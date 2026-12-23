@@ -20,6 +20,9 @@ export class NotesService {
         [noteId, messageId]
       );
     } catch (err: any) {
+      if (client) {
+        throw err;
+      }
       console.warn(`[NOTES SERVICE] Provenance record failed (non-fatal):`, err.message);
     }
   }
@@ -85,40 +88,40 @@ export class NotesService {
     return result.rows;
   }
 
-  static async softDelete(noteId: string, client?: any) {
+  static async softDelete(noteId: string, roomId: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(
-      `UPDATE notes SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING *`,
-      [noteId]
+      `UPDATE notes SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND room_id = $2 RETURNING *`,
+      [noteId, roomId]
     );
-    if (result.rows.length === 0) throw new Error(`Note ${noteId} not found`);
+    if (result.rows.length === 0) throw new Error(`Note ${noteId} not found in room ${roomId}`);
     return result.rows[0];
   }
 
-  static async restore(noteId: string, client?: any) {
+  static async restore(noteId: string, roomId: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(
-      `UPDATE notes SET deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING *`,
-      [noteId]
+      `UPDATE notes SET deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND room_id = $2 RETURNING *`,
+      [noteId, roomId]
     );
-    if (result.rows.length === 0) throw new Error(`Note ${noteId} not found`);
+    if (result.rows.length === 0) throw new Error(`Note ${noteId} not found in room ${roomId}`);
     return result.rows[0];
   }
 
-  static async hardDelete(noteId: string, client?: any) {
+  static async hardDelete(noteId: string, roomId: string, client?: any) {
     const db = client || getDB();
-    const result = await db.query(`DELETE FROM notes WHERE id = $1 RETURNING *`, [noteId]);
-    if (result.rows.length === 0) throw new Error(`Note ${noteId} not found`);
+    const result = await db.query(`DELETE FROM notes WHERE id = $1 AND room_id = $2 RETURNING *`, [noteId, roomId]);
+    if (result.rows.length === 0) throw new Error(`Note ${noteId} not found in room ${roomId}`);
     return result.rows[0];
   }
 
-  static async toggleArchive(noteId: string, isArchived: boolean, client?: any) {
+  static async toggleArchive(noteId: string, isArchived: boolean, roomId: string, client?: any) {
     const db = client || getDB();
     const result = await db.query(
-      `UPDATE notes SET archived_at = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING *`,
-      [noteId, isArchived ? new Date() : null]
+      `UPDATE notes SET archived_at = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND room_id = $3 RETURNING *`,
+      [noteId, isArchived ? new Date() : null, roomId]
     );
-    if (result.rows.length === 0) throw new Error(`Note ${noteId} not found`);
+    if (result.rows.length === 0) throw new Error(`Note ${noteId} not found in room ${roomId}`);
     return result.rows[0];
   }
 }

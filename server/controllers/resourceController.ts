@@ -35,10 +35,10 @@ export const createResource = async (req, res) => {
 
     return res.status(201).json({ success: true, data: newResource });
   } catch (error) {
+    console.error('Failed to create resource:', error);
     return res.status(500).json({
       success: false,
       message: 'Failed to create resource',
-      error: error.message,
     });
   }
 };
@@ -56,10 +56,10 @@ export const getResources = async (req, res) => {
 
     return res.status(200).json({ success: true, count: resources.length, data: resources });
   } catch (error) {
+    console.error('Failed to fetch resources:', error);
     return res.status(500).json({
       success: false,
       message: 'Failed to fetch resources',
-      error: error.message,
     });
   }
 };

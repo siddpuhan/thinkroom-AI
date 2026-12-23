@@ -56,8 +56,8 @@ export async function processPersonaStream(roomId, messageId, cleanPrompt, perso
 
     // 6. Finalize: Save to DB & emit completion
     const insertResult = await pool.query(`
-      INSERT INTO messages (text, sender_name, room_id) 
-      VALUES ($1, $2, $3) RETURNING id, created_at
+      INSERT INTO messages (text, sender_name, room_id, ai_excluded_from_extraction)
+      VALUES ($1, $2, $3, true) RETURNING id, created_at
     `, [fullResponse, persona.displayName, roomId]);
 
     io.to(roomId).emit("ai_stream_end", {

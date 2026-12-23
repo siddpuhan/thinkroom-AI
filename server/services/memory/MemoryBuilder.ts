@@ -20,7 +20,7 @@ export class MemoryBuilder {
       ]);
 
       // Filter active items
-      const pendingTasks = allTasks.filter(t => t.status === 'pending' && !t.is_deleted && !t.is_archived);
+      const pendingTasks = allTasks.filter(t => ['pending', 'in_progress', 'blocked'].includes(t.status) && !t.is_deleted && !t.is_archived);
       const activeNotes = allNotes.filter(n => !n.deleted_at && !n.archived_at);
       const activeDocs = allDocs.filter(d => !d.deleted_at && !d.archived);
 
