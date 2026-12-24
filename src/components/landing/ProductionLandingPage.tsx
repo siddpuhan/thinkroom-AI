@@ -99,9 +99,27 @@ export default function ProductionLandingPage({ onEnterChat, onEnterResources }:
         <section className="fw-shell fw-features" aria-labelledby="fw-features">
           <h2 id="fw-features">Keep track of what changed.</h2>
           <div className="fw-feature-grid">
-            <article><div className="fw-feature-visual"><span className="fw-token">TR-014</span><span>Thursday</span><span className="fw-accent">→ Friday</span></div><h3>Track commitments</h3><p>Keep the task, owner, and deadline together as the team updates the plan.</p></article>
-            <article><div className="fw-feature-visual"><span className="fw-token">Thursday</span><span className="fw-accent">→</span><span>Friday release</span></div><h3>Keep decision history</h3><p>See which decision replaced the old one and open the messages behind it.</p></article>
-            <article><div className="fw-feature-visual"><span className="fw-accent" aria-hidden="true">✦</span><span>Catch Me Up</span></div><h3>Get back up to speed</h3><p>Open a room recap for the decisions and next steps you missed while away.</p></article>
+            <article className="fw-feature-mint">
+              <div className="fw-feature-art fw-deadline-art" aria-label="API docs deadline moved from Thursday to Friday">
+                <div className="fw-mini-ticket"><span>TR-014 <b>↗</b></span><strong>Update API docs</strong><small><i /> Asha Shah</small></div>
+                <div className="fw-date-change"><span><small>PREVIOUS</small><s>Thursday</s></span><b aria-hidden="true">→</b><span><small>UPDATED</small><strong>Friday</strong></span></div>
+              </div>
+              <h3>Track commitments</h3><p>Keep the task, owner, and deadline together as the team updates the plan.</p>
+            </article>
+            <article className="fw-feature-peach">
+              <div className="fw-feature-art fw-history-art" aria-label="Friday release replaces Thursday release">
+                <div className="fw-history-line" aria-hidden="true" />
+                <div className="fw-history-entry"><i /><div><small>SUPERSEDED</small><s>Ship on Thursday</s></div></div>
+                <div className="fw-history-entry fw-history-current"><i /><div><small>CURRENT DECISION</small><strong>Ship on Friday</strong><span>“Friday gives us time for QA.”</span></div></div>
+              </div>
+              <h3>Keep decision history</h3><p>See which decision replaced the old one and open the messages behind it.</p>
+            </article>
+            <article className="fw-feature-blue">
+              <div className="fw-feature-art fw-recap-art" aria-label="Example room recap with decisions and next steps">
+                <div className="fw-recap-sheet"><span className="fw-recap-title">✦ Catch Me Up <small>Room recap</small></span><div><i>✓</i><span>Friday release confirmed</span></div><div><i>↗</i><span>API docs handed to Ravi</span></div><div><i>◷</i><span>QA review is next</span></div></div>
+              </div>
+              <h3>Get back up to speed</h3><p>Open a room recap for the decisions and next steps you missed while away.</p>
+            </article>
           </div>
         </section>
 
@@ -117,14 +135,27 @@ export default function ProductionLandingPage({ onEnterChat, onEnterResources }:
             ))}
           </div>
         </section>
-        <section className="fw-shell fw-close">
-          <h2>Start with your next project.</h2>
-          <button className="fw-btn fw-primary" onClick={onEnterResources}>Get started <span aria-hidden="true">↗</span></button>
-        </section>
+
       </main>
-      <footer className="fw-shell fw-footer">
-        <Wordmark />
-        <a href="https://github.com/siddpuhan/thinkroom-AI">GitHub <span aria-hidden="true">↗</span></a>
+      <footer className="fw-footer" aria-label="Thinkroom footer">
+        <div className="fw-shell">
+          <div className="fw-footer-top">
+            <div>
+              <h2>Great work starts<br />with a conversation.</h2>
+              <div className="fw-actions">
+                <button className="fw-btn fw-secondary" onClick={onEnterResources}>Start your room <span aria-hidden="true">↗</span></button>
+                <a className="fw-btn fw-secondary" href="#sample-room">Explore the product <span aria-hidden="true">↑</span></a>
+              </div>
+            </div>
+            <nav aria-label="Footer navigation">
+              <a href="#sample-room">Product ↗</a>
+              <a href="#evidence">Source evidence ↗</a>
+              <a href="https://github.com/siddpuhan/thinkroom-AI">GitHub ↗</a>
+            </nav>
+          </div>
+          <a href="#top" className="fw-footer-name" aria-label="Thinkroom, back to top">Thinkroom</a>
+          <div className="fw-footer-bottom"><Wordmark /><span>Built for teams that talk things through.</span><a href="#top">Back to top ↑</a></div>
+        </div>
       </footer>
     </div>
   );
