@@ -264,7 +264,7 @@
 }
 
 .ai-section-count {
-  background: rgba(124, 92, 255, 0.08);
+  background: rgba(174, 230, 139, 0.08);
   color: var(--ds-accent);
   border-radius: var(--ds-radius-full);
   padding: 2px 8px;
@@ -376,7 +376,7 @@
 }
 
 .ai-task-priority.priority-low { background: rgba(107, 203, 154, 0.1); color: var(--ds-success); }
-.ai-task-priority.priority-medium { background: rgba(124, 92, 255, 0.08); color: var(--ds-accent); }
+.ai-task-priority.priority-medium { background: rgba(174, 230, 139, 0.08); color: var(--ds-accent); }
 .ai-task-priority.priority-high { background: rgba(248, 193, 90, 0.12); color: #D97706; }
 .ai-task-priority.priority-urgent { background: rgba(248, 113, 113, 0.1); color: var(--ds-danger); }
 
@@ -466,7 +466,7 @@
   border: 1px solid var(--ds-border-medium);
 }
 
-.ai-doc-badge.category-badge { background: rgba(124, 92, 255, 0.08); color: var(--ds-accent); }
+.ai-doc-badge.category-badge { background: rgba(174, 230, 139, 0.08); color: var(--ds-accent); }
 .ai-doc-badge.status-badge.draft { background: rgba(248, 193, 90, 0.1); color: #D97706; }
 .ai-doc-badge.status-badge.final { background: rgba(107, 203, 154, 0.1); color: var(--ds-success); }
 
@@ -523,11 +523,11 @@
 .ai-doc-tag {
   font-size: 0.58rem;
   color: var(--ds-accent);
-  background: rgba(124, 92, 255, 0.06);
+  background: rgba(174, 230, 139, 0.06);
   padding: 2px 8px;
   border-radius: 4px;
   font-weight: 600;
-  border: 1px solid rgba(124, 92, 255, 0.12);
+  border: 1px solid rgba(174, 230, 139, 0.12);
 }
 
 .ai-doc-collapsible { margin-top: 8px; }
@@ -914,7 +914,7 @@
   letter-spacing: 0.02em;
 }
 
-.ai-trash-btn.restore { background: rgba(124, 92, 255, 0.08); color: var(--ds-accent); }
+.ai-trash-btn.restore { background: rgba(174, 230, 139, 0.08); color: var(--ds-accent); }
 .ai-trash-btn.restore:hover { background: var(--ds-accent); color: white; border-color: var(--ds-accent); }
 .ai-trash-btn.delete-perm { background: rgba(248, 113, 113, 0.08); color: var(--ds-danger); }
 .ai-trash-btn.delete-perm:hover { background: var(--ds-danger); color: white; border-color: var(--ds-danger); }
@@ -943,7 +943,7 @@
   font-weight: 500;
 }
 
-.ai-edit-input:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.08); }
+.ai-edit-input:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 2px rgba(174, 230, 139, 0.08); }
 
 .ai-edit-textarea {
   background: var(--ds-card);
@@ -959,7 +959,7 @@
   font-weight: 500;
 }
 
-.ai-edit-textarea:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.08); }
+.ai-edit-textarea:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 2px rgba(174, 230, 139, 0.08); }
 
 .ai-edit-actions { display: flex; gap: 6px; justify-content: flex-end; }
 
@@ -1058,9 +1058,47 @@
   font-weight: 500;
 }
 
-.ai-edit-input[type="text"]:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.08); }
+.ai-edit-input[type="text"]:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 2px rgba(174, 230, 139, 0.08); }
 
 /* ── AI glow (legacy support) ── */
 .ai-doc-glow {
   border-color: var(--ds-accent) !important;
 }
+
+/* Match the project room to the landing-page palette. */
+.ai-task-panel { background: #101914; border: 1px solid #3a5140; border-radius: 20px 0 0 20px; box-shadow: -20px 0 65px #0005; }
+.ai-panel-header { background: #17251b; padding: 22px; border-bottom-color: #334838; }
+.ai-panel-title { font-family: Georgia,serif; font-weight: 400; font-size: 24px; letter-spacing: -.035em; }
+.ai-panel-title-icon { color: #ffe6a1; }
+.ai-panel-tabs { background: #101914; padding: 10px; gap: 4px; }
+.ai-tab-btn { border-radius: 8px; }
+.ai-tab-btn.active { background: #29402d; color: #d8edc2; border-color: #56714d; }
+.ai-panel-stats { background: #121e16; padding: 14px 18px; gap: 8px; }
+.ai-stat-item { background: #1b2b20; border-color: #344b39; border-radius: 11px; }
+.ai-stat-value { color: #c6e5a4; }
+.ai-panel-content { padding: 18px; background: #101914; }
+.ai-task-card, .ai-decision-card, .ai-doc-card, .ai-trash-card { background: #1b2920; border: 1px solid #3b5040; border-radius: 14px; box-shadow: 0 5px 15px #0002; padding: 18px; }
+.ai-task-card::before { border-radius: 3px; }
+.ai-task-card-title, .ai-decision-title, .ai-doc-title { color: #f5f0de; letter-spacing: -.02em; }
+.ai-task-ai-badge { background: #d8eab2; color: #2b4326; }
+.ai-task-assignee { background: #263a2b; color: #c8dac0; }
+.ai-task-action-btn { border: 1px solid #4b6350; border-radius: 6px; min-height: 30px; }
+.ai-task-action-btn:hover { filter: brightness(1.15); }
+.ai-task-action-btn.start { background: #304730; color: #def0c3; }
+.ai-task-action-btn.done { background: #224b39; color: #c3eed5; }
+.ai-task-action-btn.block, .ai-task-action-btn.cancel { background: #29382d; color: #ebeddc; }
+.ai-task-actions button, .ai-decision-card button { border-radius: 6px; }
+.ai-panel-empty { color: #a4b8a8; }
+.ai-edit-input, .ai-edit-textarea { background: #0c160f; border-color: #435e48; }
+.ai-panel-timer-bar-fill { background: #b7df94; }
+.ai-section-count { color: #c4e6a5; background: #293e2c; }
+.ai-task-chip { background: #c3dfa7; color: #21351f; }
+@media (max-width: 480px) { .ai-task-panel { max-width: 100vw; } }
+
+/* Keep each task distinct and reserve space for its action menu. */
+.ai-panel-content .ai-task-card { margin-bottom: 16px; }
+.ai-panel-content .ai-task-card-top { padding-right: 30px; gap: 12px; min-height: 26px; }
+.ai-panel-content .ai-task-card-title { min-width: 0; overflow-wrap: anywhere; }
+.ai-panel-content .ai-card-options-trigger { top: 14px; right: 12px; width: 28px; height: 28px; }
+.ai-panel-content .ai-task-ai-badge { align-self: flex-start; margin-top: 2px; }
+.ai-panel-content .ai-task-section-label { margin-top: 14px; margin-bottom: 12px; }

@@ -2,8 +2,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  background: rgba(139, 92, 246, 0.08);
-  border: 1px solid rgba(139, 92, 246, 0.15);
+  background: rgba(174, 230, 139, 0.08);
+  border: 1px solid rgba(174, 230, 139, 0.15);
   padding: 5px 12px;
   border-radius: var(--ds-radius-full);
   color: var(--ds-accent-light);
@@ -16,8 +16,8 @@
 }
 
 .workspace-toggle-btn:hover {
-  background: rgba(139, 92, 246, 0.14);
-  border-color: rgba(139, 92, 246, 0.25);
+  background: rgba(174, 230, 139, 0.14);
+  border-color: rgba(174, 230, 139, 0.25);
   transform: translateY(-1px);
 }
 
@@ -58,7 +58,7 @@
 .workspace-toggle-btn.pulse-anim {
   animation: btnPulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
   border-color: var(--ds-accent);
-  box-shadow: 0 0 12px rgba(139, 92, 246, 0.15);
+  box-shadow: 0 0 12px rgba(174, 230, 139, 0.15);
 }
 
 @keyframes btnPulse {

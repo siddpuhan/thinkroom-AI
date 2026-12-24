@@ -10,6 +10,9 @@ import { clearOfflineMessages, getOfflineMessages, queueOfflineMessage, saveOffl
 import { clearRoomScopedStorage, resetRoomUiState, performSignOut } from '../utils/roomSession';
 import { requestAuthorizedSocketJoin } from '../utils/requestAuthorizedSocketJoin';
 import '../App.css';
+import Image from 'next/image';
+import "./room-design.css";
+import brandLogo from '../../public/thinkroom-bulb.png';
 
 import { useChatStore } from '../store/chatStore';
 import { useTaskStore } from '../store/taskStore';
@@ -103,6 +106,29 @@ export default function ChatPage() {
   const [roomRole, setRoomRole] = useState(null);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteFeedback, setInviteFeedback] = useState(null);
+  const invitePopoverRef = useRef(null);
+
+  useEffect(() => {
+    const closeOnOutsidePointer = (event) => {
+      const popover = invitePopoverRef.current;
+      if (popover?.open && !popover.contains(event.target)) {
+        popover.open = false;
+      }
+    };
+    const closeOnEscape = (event) => {
+      const popover = invitePopoverRef.current;
+      if (event.key === 'Escape' && popover?.open) {
+        popover.open = false;
+        popover.querySelector('summary')?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', closeOnOutsidePointer);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsidePointer);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, []);
 
   useEffect(() => {
     if (user) {
@@ -834,11 +860,7 @@ useEffect(() => {
             {/* LEFT */}
             <div className="cmd-left">
               <div className="cmd-brand">
-                <motion.div
-                  className="cmd-brand-dot"
-                  animate={{ boxShadow: ['0 0 12px rgba(139,92,246,0.35)', '0 0 20px rgba(139,92,246,0.5)', '0 0 12px rgba(139,92,246,0.35)'] }}
-                  transition={{ repeat: Infinity, duration: 3, ease: 'easeInOut' }}
-                />
+                <Image src={brandLogo} alt="" width={32} height={32} className="cmd-brand-logo" />
                 <span className="cmd-brand-text">ThinkRoom</span>
               </div>
               {activeRoom && (
@@ -847,25 +869,6 @@ useEffect(() => {
                   <span className="rname">{activeRoom}</span>
                   <button type="button" className="cmd-leave-btn" onClick={handleLeaveRoom} title="Leave room">✕</button>
                 </div>
-              )}
-            </div>
-
-            {/* CENTER */}
-            <div className="cmd-center">
-              {activeRoom && (
-                <>
-                  <div className="cmd-room-title">#{activeRoom}</div>
-                  <div className="cmd-meta-row">
-                    <div className={`cmd-live ${isOffline ? 'offline' : ''}`}>
-                      <span className="cmd-live-dot" />
-                      <span>{isOffline ? 'Offline' : 'Connected'}</span>
-                    </div>
-                    <span className="cmd-sep" />
-                    <span className="cmd-meta-text">
-                      {isOffline ? 'no connection' : 'Live \u2022 25ms'}
-                    </span>
-                  </div>
-                </>
               )}
             </div>
 
@@ -887,11 +890,11 @@ useEffect(() => {
                 <motion.button
                   className="cmd-ws-btn"
                   onClick={() => useTaskStore.getState().togglePanel()}
-                  whileHover={{ scale: 1.05 }}
+                  whileHover={{ scale: 1.01 }}
                   whileTap={{ scale: 0.97 }}
                   title="AI Workspace"
                 >
-                  <span className="ws-sparkle">✨</span>
+                  <span className="ws-sparkle" aria-hidden="true">✦</span>
                   <span className="ws-label">Workspace</span>
                   {wsTotalCount > 0 && (
                     <span className="ws-count">{wsTotalCount}</span>
@@ -907,7 +910,7 @@ useEffect(() => {
               )}
               <motion.div
                 className="cmd-avatar"
-                whileHover={{ scale: 1.05 }}
+                whileHover={{ scale: 1.01 }}
                 title={currentUserNameRef.current || 'User'}
               >
                 {user?.user_metadata?.avatar_url || user?.user_metadata?.picture ? (
@@ -921,7 +924,7 @@ useEffect(() => {
                 onClick={handleSignOut}
                 className="cmd-btn cmd-btn-icon"
                 title="Sign Out"
-                whileHover={{ scale: 1.05 }}
+                whileHover={{ scale: 1.01 }}
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
@@ -932,40 +935,28 @@ useEffect(() => {
             </div>
           </div>
 
-          {/* ── Info Strip ── */}
           {activeRoom && (
-            <div className="cmd-info-strip">
-              <span className="cmd-pill">
-                <span className="pill-dot green" />
-                <span className="pill-count">{messages.length}</span> messages
-              </span>
-              <span className="cmd-pill">
-                <span className={`pill-dot ${isThinking ? 'purple' : 'gray'}`} />
-                AI {isThinking ? 'thinking\u2026' : 'active'}
-              </span>
-              <span className="cmd-pill">
-                <span className={`pill-dot ${socketInstance ? 'green' : 'gray'}`} />
-                Socket {socketInstance ? 'connected' : 'disconnected'}
-              </span>
-              <span className="cmd-pill">
-                <span className="pill-dot blue" />
-                Private room
-              </span>
-              {queuedCount > 0 && (
-                <span className="cmd-pill">
-                  <span className="pill-dot yellow" />
-                  {queuedCount} queued
-                </span>
-              )}
+            <div className="room-toolbar">
+              <div className="room-heading"><span className="room-eyebrow">PROJECT ROOM</span><h1>Conversation <span>/{activeRoom}</span></h1></div>
+              <div className="room-toolbar-right">
+                <span className="room-connection"><i />{isOffline ? 'Offline' : 'Connected'}</span>
+                <span className="room-message-count">{messages.length} messages</span>
+                {isThinking && <span className="room-ai-status" role="status">AI is thinking…</span>}
+                {queuedCount > 0 && <span className="room-ai-status">{queuedCount} queued</span>}
+                {roomRole === 'owner' && <details ref={invitePopoverRef} className="room-invite">
+                  <summary>Invite teammate <span aria-hidden="true">+</span></summary>
+                  <div className="room-invite-popover">
+                    <h2>Bring your team in.</h2>
+                    <p>Invite a teammate by their account email.</p>
               {roomRole === 'owner' && (
-                <form onSubmit={handleInviteTeammate} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginLeft: 'auto' }}>
+                <form onSubmit={handleInviteTeammate} className="room-invite-form">
                   <input
                     type="email"
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
                     placeholder="Invite teammate email"
                     aria-label="Invite teammate email"
-                    style={{ fontSize: '12px', padding: '4px 8px', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.16)', background: 'transparent', color: 'inherit' }}
+                    className="room-invite-email"
                   />
                   <button type="submit" className="cmd-pill" style={{ cursor: 'pointer' }}>
                     Invite
@@ -977,6 +968,10 @@ useEffect(() => {
                   )}
                 </form>
               )}
+
+                  </div>
+                </details>}
+              </div>
             </div>
           )}
         </header>
@@ -1056,6 +1051,7 @@ useEffect(() => {
                         <MessageBubble
                           key={msg.id ?? `${msg.created_at || msg.timestamp}-${msg.text}`}
                           message={msg}
+                          avatarUrl={isMine ? (user?.user_metadata?.avatar_url || user?.user_metadata?.picture) : (msg.avatar_url || msg.avatarUrl || msg.sender_avatar_url)}
                           isOwnMessage={isMine}
                           groupedWithPrev={groupedWithPrev}
                         />
@@ -1107,7 +1103,7 @@ useEffect(() => {
               socket={joinedRoomSocket}
               roomId={activeRoom}
               userName={currentUserNameRef.current}
-              placeholder="Message ThinkRoom AI..."
+              placeholder="Write to your team…"
             />
           </div>
         )}
