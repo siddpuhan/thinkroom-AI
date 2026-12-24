@@ -1,3 +1,4 @@
+import brandLogo from "../../public/thinkroom-bulb.png";
 import React from 'react';
 import { SupabaseProvider } from "../components/SupabaseProvider";
 import { createClient } from "../lib/supabase-server";
@@ -7,6 +8,7 @@ import "../App.css";
 
 export const metadata = {
   title: "ThinkRoom AI",
+  icons: { icon: brandLogo.src },
   description: "AI Workspace and Chat",
 };
 
