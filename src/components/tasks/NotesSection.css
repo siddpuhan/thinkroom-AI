@@ -40,7 +40,7 @@
 }
 
 .ai-notes-search::placeholder { color: var(--ds-text-muted); font-weight: 400; }
-.ai-notes-search:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.08); }
+.ai-notes-search:focus { border-color: var(--ds-accent); box-shadow: 0 0 0 2px rgba(174, 230, 139, 0.08); }
 
 .ai-notes-filter-group {
   display: flex;
@@ -149,7 +149,7 @@
   border-radius: var(--ds-radius-sm);
   display: grid;
   place-items: center;
-  background: var(--note-color, rgba(124, 92, 255, 0.08));
+  background: var(--note-color, rgba(174, 230, 139, 0.08));
   border: 1px solid var(--ds-border);
   font-size: 1.1rem;
   flex: none;
@@ -241,7 +241,7 @@
 .ai-note-btn:hover { background: var(--ds-card); color: var(--ds-text); }
 
 .ai-note-btn.archive { color: var(--ds-accent); }
-.ai-note-btn.archive:hover { background: rgba(124, 92, 255, 0.08); }
+.ai-note-btn.archive:hover { background: rgba(174, 230, 139, 0.08); }
 
 .ai-note-btn.delete { color: var(--ds-danger); }
 .ai-note-btn.delete:hover { background: rgba(248, 113, 113, 0.08); }

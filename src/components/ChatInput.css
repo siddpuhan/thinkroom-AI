@@ -23,7 +23,7 @@
 
 .input-wrapper:focus-within {
   border-color: var(--ds-accent);
-  box-shadow: 0 0 0 3px rgba(124, 92, 255, 0.08), var(--ds-shadow-lg);
+  box-shadow: 0 0 0 3px rgba(174, 230, 139, 0.08), var(--ds-shadow-lg);
 }
 
 .premium-textarea {
@@ -86,12 +86,12 @@
   width: auto;
   padding: 0 8px;
   border-radius: 20px;
-  background: rgba(124, 92, 255, 0.06);
-  border: 1px solid rgba(124, 92, 255, 0.12);
+  background: rgba(174, 230, 139, 0.06);
+  border: 1px solid rgba(174, 230, 139, 0.12);
 }
 
 .input-icon-btn.ai-mention:hover {
-  background: rgba(124, 92, 255, 0.12);
+  background: rgba(174, 230, 139, 0.12);
 }
 
 /* Legacy attachment button */

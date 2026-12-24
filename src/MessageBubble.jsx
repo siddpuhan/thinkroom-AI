@@ -1,6 +1,6 @@
 import React, { useState, lazy, Suspense } from 'react';
 import { motion } from 'framer-motion';
-import { Copy, RefreshCw, Check, Zap } from 'lucide-react';
+import { Copy, RefreshCw, Check, Zap, UserRound } from 'lucide-react';
 
 const MarkdownRenderer = lazy(() => import('./components/MarkdownRenderer'));
 
@@ -20,11 +20,12 @@ const PERSONA_COLORS = {
   "Cybersec Engineer": "text-red-500",
   "Product Manager": "text-yellow-500",
   "Friendly Mentor": "text-green-500",
-  "Root-Cause Analyst": "text-purple-500",
-  "ThinkRoom AI": "text-purple-400"
+  "Root-Cause Analyst": "text-emerald-400",
+  "ThinkRoom AI": "text-emerald-300"
 };
 
-const MessageBubble = ({ message, isOwnMessage, groupedWithPrev }) => {
+const MessageBubble = ({ message, isOwnMessage, groupedWithPrev, avatarUrl }) => {
+  const [failedAvatar, setFailedAvatar] = useState(null);
   const [copied, setCopied] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
 
@@ -43,7 +44,8 @@ const MessageBubble = ({ message, isOwnMessage, groupedWithPrev }) => {
       ? 'You' 
       : (message.sender_name || 'Anonymous');
   
-  const avatarInitial = isAI ? '🤖' : displayName.charAt(0).toUpperCase();
+  const photo = avatarUrl || message.avatar_url || message.avatarUrl || message.sender_avatar_url;
+  const safePhoto = typeof photo === 'string' && /^https?:\/\//i.test(photo) ? photo : null;
 
   const statusIcon = {
     sending: '🕒',
@@ -69,9 +71,11 @@ const MessageBubble = ({ message, isOwnMessage, groupedWithPrev }) => {
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
     >
-      {!isOwnMessage && <div className={`avatar ${isAI ? 'ai-avatar' : ''}`}>{avatarInitial}</div>}
+      <div className={`avatar ${isAI ? 'ai-avatar' : ''}`} aria-hidden="true">
+        {safePhoto && failedAvatar !== safePhoto ? <img src={safePhoto} alt="" referrerPolicy="no-referrer" onError={() => setFailedAvatar(safePhoto)} /> : isAI ? <Zap size={16} /> : <UserRound size={17} />}
+      </div>
       <div className="message-content">
-        {!isOwnMessage && (
+        {(
           <div className={`message-sender-name ${personaColor || ''}`}>
             {displayName}
             {isAI && <span className="ai-badge"><Zap size={10} style={{display: 'inline', marginRight: '2px', marginBottom: '1px'}}/>AI</span>}
