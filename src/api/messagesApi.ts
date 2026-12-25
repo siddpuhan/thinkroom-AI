@@ -21,7 +21,7 @@ export const fetchMessagesApi = async (token, roomId) => {
   } catch (err) {
     if (err instanceof TypeError) {
       throw new ApiError(
-        'Cannot connect to server. Please make sure the backend is running on port 5000.',
+        'Unable to connect right now. The server may be waking up; please try again shortly.',
         { status: 0, isNetworkError: true, code: 'NETWORK_ERROR' }
       );
     }
@@ -70,7 +70,7 @@ export const sendMessageApi = async (text, sender_id, token = null, sender_name 
   } catch (err) {
     if (err instanceof TypeError) {
       throw new ApiError(
-        'Cannot connect to server. Please make sure the backend is running on port 5000.',
+        'Unable to connect right now. The server may be waking up; please try again shortly.',
         { status: 0, isNetworkError: true, code: 'NETWORK_ERROR' }
       );
     }

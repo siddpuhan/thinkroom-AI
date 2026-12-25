@@ -160,7 +160,7 @@ export default function ChatPage() {
           });
         } catch (error) {
           if (error instanceof TypeError && error.message === 'Failed to fetch') {
-            console.warn('Backend server not reachable — user sync skipped. Start the server on port 5000.');
+            console.warn('Backend connection pending — user sync unavailable.');
           } else {
             console.error('Failed to sync user to database:', error);
           }
@@ -338,7 +338,7 @@ export default function ChatPage() {
       socket.on('connect_error', (error) => {
         const msg = error.message || String(error);
         if (msg.includes('websocket error') || msg.includes('ECONNREFUSED') || msg.includes('Failed to fetch')) {
-          console.warn('[SOCKET] Server unreachable — will retry connecting. Make sure the backend is running on port 5000.');
+          console.warn('[SOCKET] Connection pending — retrying while the server becomes available.');
         } else if (msg.includes('Authentication error') || msg.includes('token')) {
           console.warn('[SOCKET] Authentication status:', msg);
           if (socket?.active) {

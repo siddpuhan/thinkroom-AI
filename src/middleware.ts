@@ -4,6 +4,10 @@ import { createClient } from "@/lib/supabase-server";
 // Single auth guard. Protects /chat and /resources.
 // Unauthenticated visitors land on /. Authenticated users proceed.
 export async function middleware(request: NextRequest) {
+  // The public health check must reach the backend before a user signs in.
+  if (request.nextUrl.pathname === "/api/ping") {
+    return NextResponse.next();
+  }
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
 

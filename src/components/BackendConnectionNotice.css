@@ -1,0 +1,9 @@
+.backend-notice { position: fixed; z-index: 3000; top: 16px; left: 50%; transform: translateX(-50%); width: min(480px,calc(100% - 32px)); box-sizing: border-box; display: flex; align-items: center; gap: 12px; padding: 15px 18px; border: 1px solid #5a7051; border-radius: 12px; color: #f3eedb; background: #1a291ff5; box-shadow: 0 10px 32px #0005; font: 13px/1.5 "Helvetica Neue",Arial,sans-serif; }
+.backend-notice strong { display: block; font-size: 12px; font-weight: 600; }
+.backend-notice p { margin: 4px 0 0; color: #b8c9ac; font-size: 11px; }
+.backend-notice-indicator { flex: 0 0 8px; height: 8px; border-radius: 50%; background: #e6dca0; }
+.backend-notice-indicator.is-waiting { animation: backend-wait 1.8s ease-in-out infinite; }
+.backend-notice button { padding: 7px 12px; border: 1px solid #6c805e; border-radius: 7px; background: #d6e7b6; color: #25351f; font: inherit; font-size: 11px; cursor: pointer; }
+.backend-notice button:focus-visible { outline: 2px solid #fff1c5; outline-offset: 3px; }
+@keyframes backend-wait { 50% { opacity: .35; } }
+@media(prefers-reduced-motion:reduce) { .backend-notice-indicator.is-waiting { animation: none; } }

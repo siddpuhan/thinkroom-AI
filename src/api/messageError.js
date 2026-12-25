@@ -12,7 +12,7 @@ export function classifyMessageApiError(error) {
   if (error?.isNetworkError) {
     return {
       kind: 'network',
-      userMessage: 'Cannot connect to the server. Make sure the backend is running on port 5000.',
+      userMessage: 'Unable to connect right now. The server may be waking up; please try again shortly.',
       logLevel: 'warn',
     };
   }

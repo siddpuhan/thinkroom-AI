@@ -1,4 +1,5 @@
 import brandLogo from "../../public/thinkroom-bulb.png";
+import BackendConnectionNotice from "../components/BackendConnectionNotice";
 import React from 'react';
 import { SupabaseProvider } from "../components/SupabaseProvider";
 import { createClient } from "../lib/supabase-server";
@@ -25,6 +26,7 @@ export default async function RootLayout({
     <html lang="en" suppressHydrationWarning>
       <body>
         <SupabaseProvider initialSession={initialSession}>
+          <BackendConnectionNotice />
           {children}
         </SupabaseProvider>
       </body>
